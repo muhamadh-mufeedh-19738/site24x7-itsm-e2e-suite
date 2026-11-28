@@ -449,6 +449,32 @@ def do_recreate(api, d, templates, check_only, only):
     return results
 
 
+def write_live_list(api, d, grid):
+    """Save the integrations as they are NOW (new ids after the re-add) to
+    integrations.json, in the same shape s247_integrations.js writes.
+    If the browser capture that follows fails, the suite falls back to this
+    file, so the trigger test never uses ids that were just deleted
+    (builds #118/#119: every trigger test got 404 'Resource not found')."""
+    try:
+        items = api.list()
+    except RuntimeError as exc:
+        log(f"  [WARN] could not refresh integrations.json: {exc}")
+        return
+    out = {"captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "grid": grid,
+           "endpoints": ["/app/api/third_party_services (integration_setup.py)"],
+           "integrations": [{
+               "name": it.get("name"),
+               "type": None,
+               "type_id": str(it.get("type")) if it.get("type") is not None else None,
+               "status": "Suspended" if str(it.get("service_status")) == "1" else "Active",
+               "raw": it} for it in items]}
+    with open(os.path.join(d, "integrations.json"), "w") as fh:
+        json.dump(out, fh, indent=2)
+    log(f"  [OK] integrations.json refreshed with the new ids "
+        f"({len(items)} integration(s))")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -482,6 +508,8 @@ def main():
             "integrations are used as they are.")
         return
     res = do_recreate(api, d, templates, a.check, set(a.only))
+    if not a.check:
+        write_live_list(api, d, grid)
     n_pass = sum(r["status"] == "PASS" for r in res)
     log(f"\n  {n_pass}/{len(res)} integration(s) added and verified.")
     sys.exit(0 if all(r["status"] in ("PASS", "READY") for r in res) else 1)
