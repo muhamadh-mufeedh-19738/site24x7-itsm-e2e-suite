@@ -2321,7 +2321,11 @@ def main():
         ctx.res.save()
     worst = max((RANK[r["status"]] for r in ctx.res.rows.values()), default=0)
     log(f"done: {len(ctx.res.rows)} results -> {OUT}")
-    sys.exit(0 if worst <= RANK["INFO"] else 1 if worst <= RANK["INCONCLUSIVE"] else 2)
+    rc = 0 if worst <= RANK["INFO"] else 1 if worst <= RANK["INCONCLUSIVE"] else 2
+    if rc == 0 and ctx.res.meta.get("uncovered"):
+        rc = 1   # a new NT integration on the account: build turns YELLOW so it is seen
+        log("new integration with Notification Template found, not covered yet -> build YELLOW")
+    sys.exit(rc)
 
 
 def _safe(ctx, fn):

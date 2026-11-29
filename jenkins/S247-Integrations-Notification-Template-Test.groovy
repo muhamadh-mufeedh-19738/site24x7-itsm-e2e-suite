@@ -368,7 +368,7 @@ pipeline {
                         // Never leave secrets lying in the workspace
                         sh 'set +x; python3 "$WORKSPACE/suite_tools.py" cleanup "$WORKSPACE/suite" || echo "WARNING: could not clean secrets from workspace"'
                     }
-                    echo "NT test finished with exit code ${rc}  (0 = all pass, 1 = only known defects / checks, 2 = new defect or blocked)"
+                    echo "NT test finished with exit code ${rc}  (0 = all pass, 1 = only known defects / checks / new NT integration found, 2 = new defect or blocked)"
 
                     // If the login failed, keep the screenshot so we can SEE why
                     sh 'set +x; python3 "$WORKSPACE/suite_tools.py" shot "$WORKSPACE" || true'
@@ -395,7 +395,7 @@ pipeline {
                     if (rc == 0 && found == 0) {
                         echo "ALL PASS for account '${params.ACCOUNT}'. Open 'NT Report' on the left."
                     } else if (rc == 1 && found == 0) {
-                        unstable("Only known defects / checks for account '${params.ACCOUNT}'. Open 'NT Report' on the left.")
+                        unstable("Only known defects / checks, or a new NT integration found, for account '${params.ACCOUNT}'. Open 'NT Report' on the left.")
                     } else if (found != 0) {
                         error("THE NT TEST PRODUCED NO REPORT (exit code ${rc}). Read the output above for the reason.")
                     } else {

@@ -68,6 +68,8 @@ def main():
         verdict, vc = f"NOT OK - {len({r['id'] for r in bad})} problem(s) need a look", "bad"
     elif chk:
         verdict, vc = "OK - only known defects / checks", "warn"
+    elif meta.get("uncovered"):
+        verdict, vc = "OK - all tested cases pass, but a NEW integration with Notification Template needs adding (see below)", "warn"
     else:
         verdict, vc = "ALL PASS", "good"
     total = len(rows)
