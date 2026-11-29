@@ -522,6 +522,10 @@ def main():
                          "(test_config.json). Read-only against Site24x7.")
     ap.add_argument("--login-only", action="store_true",
                     help="refresh this account's cookie and stop")
+    ap.add_argument("--nt", action="store_true",
+                    help="run the Notification Template test (nt_pipeline.py); "
+                         "extra options: --nt-integrations sdp,snow,snowev,halo,fs "
+                         "--nt-level full|basic")
     ap.add_argument("--no-login", action="store_true",
                     help="skip the cookie refresh (use the saved one)")
     args, passthrough = ap.parse_known_args()
@@ -743,6 +747,13 @@ def main():
     if args.login_only:
         log("\n  Cookie refreshed. Stopping (--login-only).")
         return
+
+    if args.nt:
+        section(f"NOTIFICATION TEMPLATE TEST — {name}")
+        rc = run([sys.executable, os.path.join(HERE, "nt_pipeline.py")] + passthrough,
+                 env, d, "nt_pipeline.py")
+        run([sys.executable, os.path.join(HERE, "nt_report.py")], env, d, "nt_report.py")
+        sys.exit(rc)
 
     # ---- ADD INTEGRATIONS (mandatory in a full run) ----------------------
     # Every covered integration is deleted and ADDED again (DOWN/TROUBLE/

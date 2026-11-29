@@ -143,7 +143,25 @@ TOKEN_ARGS=(
 )
 [[ -n "${SCOPE:-}" ]] && TOKEN_ARGS+=( --data-urlencode "scope=$SCOPE" )
 
-RESPONSE="$(curl -sS -X POST "$ACCOUNTS_URL/oauth/v2/token" "${TOKEN_ARGS[@]}")"
+# Reuse a token minted in the last 50 minutes (tokens live 60). Live Zoho
+# (accounts.zoho.com) refuses a refresh token that mints too often
+# ("too many requests continuously"), and every stage calls this script.
+# The cache sits next to the secrets file, is chmod 600 and matches the
+# git-ignored '.token*.env' pattern. TOKEN_NO_CACHE=1 forces a fresh token.
+CACHE_FILE="${ENV_FILE%.env}.cache.env"
+RESPONSE=""
+if [[ -z "${TOKEN_NO_CACHE:-}" && -s "$CACHE_FILE" ]]; then
+  CACHE_MTIME="$(stat -f %m "$CACHE_FILE" 2>/dev/null || stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0)"
+  if (( $(date +%s) - CACHE_MTIME < 3000 )); then
+    RESPONSE="$(cat "$CACHE_FILE")"
+  fi
+fi
+if [[ -z "$RESPONSE" ]]; then
+  RESPONSE="$(curl -sS -X POST "$ACCOUNTS_URL/oauth/v2/token" "${TOKEN_ARGS[@]}")"
+  if printf '%s' "$RESPONSE" | grep -q '"access_token"'; then
+    ( umask 077; printf '%s' "$RESPONSE" > "$CACHE_FILE" )
+  fi
+fi
 
 # --- Extract access_token (jq if available, else grep/sed fallback) ----------
 # '|| true': with 'set -o pipefail' a grep that finds nothing (e.g. no "error"

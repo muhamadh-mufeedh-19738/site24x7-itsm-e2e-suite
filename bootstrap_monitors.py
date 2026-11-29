@@ -254,10 +254,14 @@ def discover_profiles(grid, token):
     # threshold profile — must be a WEBSITE/URL threshold profile
     code, payload = api(grid, "/api/threshold_profiles", token)
     tpid = tpname = None
-    for p in data_of(payload):
-        # type 1 / "URL" is the website monitor threshold profile
-        if str(p.get("type", "")).upper() in ("URL", "1", "HOMEPAGE"):
-            tpid, tpname = p.get("profile_id"), p.get("profile_name")
+    # type 1 / "URL" is the website monitor threshold profile. Prefer an exact
+    # URL match; HOMEPAGE (web page speed) is NOT valid for a URL monitor.
+    for want in (("URL", "1"), ("HOMEPAGE",)):
+        for p in data_of(payload):
+            if str(p.get("type", "")).upper() in want:
+                tpid, tpname = p.get("profile_id"), p.get("profile_name")
+                break
+        if tpid:
             break
     if not tpid:  # fall back to the first one of any type
         items = data_of(payload)
