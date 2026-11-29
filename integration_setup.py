@@ -65,6 +65,7 @@ TYPES = {
     11: ("service_now", None,          "ServiceNow"),
     20: ("zdesk",       None,          "Zoho Desk"),
     26: ("discord",     "url",         "Discord"),
+    51: ("glpi",        None,          "GLPI"),
 }
 # Supported but NOT in scope now (left untouched): uncomment to cover them.
 #   8:  ("webhooks", "password", "Custom Webhook"),
@@ -75,7 +76,8 @@ TYPES = {
 AUTO_SECRET = {33}
 # Per type, fields that are NOT secret there even though they are in
 # SECRET_FIELDS (a webhook's URL and basic-auth user name).
-KEEP_FIELDS = {8: {"url", "username"}}
+KEEP_FIELDS = {8: {"url", "username"},
+               51: {"url"}}          # GLPI: url is the server address, tokens live in the credential profile
 # Fields the server owns or that are never returned — not part of the
 # template and not compared on read-back.
 SERVER_FIELDS = {"service_id", "service_status", "is_edit_allowed",

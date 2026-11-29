@@ -321,7 +321,7 @@ INTEGRATIONS_FILE = "integrations.json"
 ITSM_VERIFIABLE = ("servicenow", "service-now", "snow", "zoho desk",
                    "zohodesk", "servicedesk plus", "sdp", "haloitsm",
                    "halo itsm", "halo", "pagerduty", "topdesk", "top desk",
-                   "itoc360")
+                   "itoc360", "glpi")
 
 
 # Site24x7 returns the third-party app as a NUMERIC id and its own UI
@@ -343,6 +343,7 @@ APP_IDS = {
     # The old entry "48": "TOPdesk" was wrong -- the account reports TOPdesk
     # as 45, which is why reports showed "app id 45 (name unknown)".
     "45": "TOPdesk",
+    "51": "GLPI",
     "5": "Slack",
     "18": "Zoho Cliq",
     "21": "Telegram",

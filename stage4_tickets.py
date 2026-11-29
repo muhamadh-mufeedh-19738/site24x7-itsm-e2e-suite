@@ -1037,10 +1037,145 @@ class TopDesk(Tool):
         return st, rows
 
 
+class Glpi(Tool):
+    """GLPI legacy REST API (apirest.php), read-only.
+
+    Auth: initSession with the App-Token header and 'user_token <token>'
+    (the same pair Site24x7's GLPI credential profile holds: App Token as
+    user name, user API token as password). Site24x7 logs the GLPI ticket
+    id ($.id of the create reply), so get_ticket() opens that exact ticket:
+    no name matching, so another monitor's ticket can never count.
+    Status: 1 New, 2 Assigned, 3 Planned, 4 Pending, 5 Solved, 6 Closed.
+    """
+    name = "GLPI"
+    STATUS = {1: "new", 2: "assigned", 3: "planned", 4: "pending",
+              5: "solved", 6: "closed"}
+
+    def __init__(self):
+        self.url = env("GLPI_URL").rstrip("/")
+        self.app = env("GLPI_APP_TOKEN")
+        self.user = env("GLPI_USER_TOKEN")
+        self.session = None
+
+    def configured(self):
+        return bool(self.url and self.app and self.user)
+
+    def _login(self):
+        if self.session:
+            return True, ""
+        h = {"App-Token": self.app, "Authorization": f"user_token {self.user}",
+             "Content-Type": "application/json", "Accept": "application/json"}
+        for method in ("GET", "POST"):
+            st, js, raw = request(f"{self.url}/apirest.php/initSession",
+                                  headers=h, method=method,
+                                  data=(b"{}" if method == "POST" else None))
+            if st == 200 and isinstance(js, dict) and js.get("session_token"):
+                self.session = js["session_token"]
+                self._set_tz()
+                return True, ""
+        return False, f"initSession status={st} {str(raw)[:150]}"
+
+    def _headers(self):
+        return {"App-Token": self.app, "Session-Token": self.session or "",
+                "Accept": "application/json"}
+
+    def _set_tz(self):
+        """GLPI returns naive local times in the session's timezone (the
+        trial is Indian/Maldives, UTC+5). Set GLPI_TZ_OFFSET from it so
+        parse_ticket_time() converts to UTC, unless it was set by hand."""
+        if os.environ.get("GLPI_TZ_OFFSET", "").strip():
+            return
+        try:
+            from zoneinfo import ZoneInfo
+            st, js, raw = request(f"{self.url}/apirest.php/getFullSession",
+                                  headers=self._headers())
+            tz = ((js or {}).get("session") or {}).get("glpitimezone")
+            if tz:
+                off = datetime.now(ZoneInfo(tz)).utcoffset().total_seconds() / 3600
+                os.environ["GLPI_TZ_OFFSET"] = str(off)   # parse_ticket_time does naive - offset
+        except Exception:  # noqa: BLE001 - fall back to the UTC assumption
+            pass
+
+    def connect(self):
+        if not self.configured():
+            return False, ("not configured (set GLPI_URL, GLPI_APP_TOKEN and "
+                           "GLPI_USER_TOKEN in .itsm.env)")
+        ok, why = self._login()
+        return (True, "session opened") if ok else (False, why)
+
+    def _row(self, t):
+        st = t.get("status")
+        try:
+            st = self.STATUS.get(int(st), str(st))
+        except (TypeError, ValueError):
+            st = str(st)
+        return st
+
+    def search_by_window(self, monitor_text, since_utc, until_utc):
+        if not self.configured():
+            return []
+        ok, why = self._login()
+        if not ok:
+            raise SearchError(f"GLPI {why}")
+        st, js, raw = request(f"{self.url}/apirest.php/Ticket?range=0-99"
+                              f"&sort=id&order=DESC", headers=self._headers())
+        if st not in (200, 206) or not isinstance(js, list):
+            raise SearchError(f"GLPI search status={st} {str(raw)[:150]}")
+        out = []
+        for t in js:
+            if not isinstance(t, dict):
+                continue
+            title = str(t.get("name") or "")
+            if not mentions_monitor(title, monitor_text):
+                continue
+            created = t.get("date_creation") or t.get("date")
+            dt, how = parse_ticket_time(created, "glpi")
+            if dt and (dt < since_utc or dt > until_utc):
+                continue
+            out.append({"ticket_id": str(t.get("id")), "status": self._row(t),
+                        "summary": title[:80], "created_raw": created,
+                        "created_utc": dt.isoformat() if dt else None,
+                        "read_as": how, "source": "GLPI"})
+        return out
+
+    def get_ticket(self, tid):
+        if not self.configured():
+            return {"found": False, "error": "not configured"}
+        ok, why = self._login()
+        if not ok:
+            return {"found": False, "error": why}
+        st, js, raw = request(f"{self.url}/apirest.php/Ticket/"
+                              f"{urllib.parse.quote(str(tid))}",
+                              headers=self._headers())
+        if st == 200 and isinstance(js, dict) and js.get("id"):
+            return {"found": True, "status": self._row(js),
+                    "summary": str(js.get("name", ""))[:80],
+                    "created": js.get("date_creation")}
+        if st == 404 or (isinstance(js, list) and js and "NOT_FOUND" in str(js[0])):
+            return {"found": False, "error": "ticket not found in GLPI"}
+        return {"found": False, "error": f"status={st} {str(raw)[:120]}"}
+
+    def search_recent(self, text, limit=10):
+        if not self.configured() or not self._login()[0]:
+            return None, []
+        st, js, raw = request(f"{self.url}/apirest.php/Ticket?range=0-{int(limit) * 5}"
+                              f"&sort=id&order=DESC", headers=self._headers())
+        rows = []
+        if st in (200, 206) and isinstance(js, list):
+            for t in js:
+                if isinstance(t, dict) and text.lower() in str(t.get("name", "")).lower():
+                    rows.append({"number": t.get("id"), "status": self._row(t),
+                                 "closed": str(t.get("status")) in ("5", "6"),
+                                 "short_description": str(t.get("name", ""))[:100],
+                                 "creationDate": t.get("date_creation")})
+        return st, rows[:limit]
+
+
 def build_tools():
     return {"halo": Halo(), "servicenow": ServiceNow(),
             "zohodesk": ZohoDesk(), "sdp": SDP(),
-            "pagerduty": PagerDuty(), "topdesk": TopDesk()}
+            "pagerduty": PagerDuty(), "topdesk": TopDesk(),
+            "glpi": Glpi()}
 
 
 # Site24x7's own "Alert Mode" / communicationmode value -> adapter key.
@@ -1059,6 +1194,7 @@ MODE_INT_TO_TOOL = {
     24: "zohodesk",     # ZDESK — Zoho Desk
     52: "halo",         # HaloITSM
     54: "topdesk",      # TOPdesk (CommunicationMode seen live on the QA grid)
+    60: "glpi",         # GLPI (ThirdPartyServices.GLPI alertType 60, Ethukku_intha_branch)
     # Corrected 3 Nov 2026 from Web_Mon ThirdPartyServices.java alertType
     # (were 15 / 23 / 29, which are other tools). Must match stage3's table.
     13: "opsgenie",     # OpsGenie (no adapter yet)
@@ -1095,6 +1231,8 @@ MODE_TO_TOOL = {
     "24":                     "zohodesk",
     "52":                     "halo",
     "54":                     "topdesk",
+    "glpi":                   "glpi",
+    "60":                     "glpi",
 }
 
 # Delivery modes that are real, but are NOT ticketing tools. There will
@@ -1309,6 +1447,8 @@ def pick_tool(integration_name, tools, delivery_modes=None):
         return tools["halo"]
     if "topdesk" in n or "top desk" in n:
         return tools.get("topdesk")
+    if "glpi" in n:
+        return tools.get("glpi")
     if "zoho" in n or ("desk" in n and "topdesk" not in n):
         return tools["zohodesk"]
     if "pager" in n or "pagerduty" in n:

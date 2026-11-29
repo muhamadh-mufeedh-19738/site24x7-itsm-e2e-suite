@@ -155,6 +155,7 @@ MODE_INT_TO_TOOL = {
     # account 3 Nov 2026 from Trigger Test rows:
     55: "mattermost",   # Mattermost  (service type 46, Collaboration)
     56: "itoc360",      # iTOC360     (service type 47, IncidentManagement)
+    60: "glpi",         # GLPI        (service type 51, Ethukku_intha_branch)
 }
 
 # Ticket IDs that are obviously not real IDs and must be discarded.

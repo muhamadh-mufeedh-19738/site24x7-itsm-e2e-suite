@@ -133,6 +133,27 @@
         "send_incident_parameters": true,
         "name": "Discord Sanity"
       }
+    },
+    {
+      "name": "GLPI Sanity",
+      "type_id": 51,
+      "app": "GLPI",
+      "secret_field": null,
+      "secret_auto": false,
+      "template": {
+        "sendClearAlerts": 0,
+        "down_alert": true,
+        "credential_profile_id": "73970000004561105",
+        "manual_resolve": false,
+        "type": 51,
+        "title": "$MONITORNAME is $STATUS",
+        "url": "https://salsabeelenterprises.in1.glpi-network.cloud",
+        "selection_type": 0,
+        "trouble_alert": true,
+        "critical_alert": true,
+        "send_incident_parameters": true,
+        "name": "GLPI Sanity"
+      }
     }
   ]
 }
