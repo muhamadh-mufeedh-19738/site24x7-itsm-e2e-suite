@@ -1716,15 +1716,39 @@ def existing_track(ctx):
     seen = ctx.assets.setdefault("existing_seen", {})
     for k in tpl:
         seen[k] = True
+    # An integration re-added this run (the sanity job deletes and re-adds SDP OD)
+    # loses its templates; seen on Jenkins 29 Nov: the profile then had NO links
+    # at all. That is reported as a check (yellow), not as a template defect.
+    recreated = [k for k, t in tpl.items() if t.get("created_now")]
     for k, t in tpl.items():
         if t.get("created_now"):
-            r.put("B-07", k, "INFO", "first run: linking the existing template to QA NT Profile Existing now")
+            r.put("B-07", k, "INFO", "existing template (re)created this run: linking it to QA NT Profile Existing now")
+        elif t["tid"] in linked:
+            r.put("B-07", k, "PASS", f"profile links {linked}; this template linked")
+        elif recreated and not linked:
+            r.put("B-07", k, "INCONCLUSIVE",
+                  f"profile had NO template links at all; this happened together with the {', '.join(recreated)} "
+                  "template being deleted (integration re-added by the sanity job). Re-linked now; check the next run.")
         else:
-            r.put("B-07", k, "PASS" if t["tid"] in linked else "DEFECT",
-                  f"profile links {linked}; this template {'linked' if t['tid'] in linked else 'NOT linked'}")
-    if linked != want:
-        ok, d = link_profile(ctx, mon, want)
-        r.note(f"QA NT Profile Existing links set to the existing templates: {ok} ({d})")
+            r.put("B-07", k, "DEFECT", f"profile links {linked}; this template NOT linked")
+    # keep links that are not ours (for example the GLPI trial template):
+    # anything still existing whose name is not an existing template we manage
+    our_names = {t["name"] for t in tpl.values()}
+    keep = []
+    for x in linked:
+        if x in want:
+            continue
+        try:
+            c, d, b = s.template(x)
+        except Exception:  # noqa: BLE001
+            d = {}
+        nm = str(d.get("template_name") or d.get("name") or "")
+        if d and nm and nm not in our_names:
+            keep.append(x)
+    want2 = sorted(set(want) | set(keep))
+    if linked != want2:
+        ok, d = link_profile(ctx, mon, want2)
+        r.note(f"QA NT Profile Existing links set (kept {len(keep)} other link(s)): {ok} ({d})")
     save_assets(ctx.assets)
     # B-03: form data still valid in the tool
     for k, t in tpl.items():
