@@ -143,7 +143,8 @@ TOKEN_ARGS=(
 )
 [[ -n "${SCOPE:-}" ]] && TOKEN_ARGS+=( --data-urlencode "scope=$SCOPE" )
 
-# Reuse a token minted in the last 50 minutes (tokens live 60). Live Zoho
+# Reuse a token minted in the last 15 minutes (tokens live 60, so a reused one
+# still has 45+ minutes left for the caller). Live Zoho
 # (accounts.zoho.com) refuses a refresh token that mints too often
 # ("too many requests continuously"), and every stage calls this script.
 # The cache sits next to the secrets file, is chmod 600 and matches the
@@ -155,7 +156,7 @@ if [[ -z "${TOKEN_NO_CACHE:-}" && -s "$CACHE_FILE" ]]; then
   # prints filesystem text, so the result must be checked to be a number.
   CACHE_MTIME="$(stat -c %Y "$CACHE_FILE" 2>/dev/null || stat -f %m "$CACHE_FILE" 2>/dev/null || true)"
   [[ "$CACHE_MTIME" =~ ^[0-9]+$ ]] || CACHE_MTIME=0
-  if (( $(date +%s) - CACHE_MTIME < 3000 )); then
+  if (( $(date +%s) - CACHE_MTIME < 900 )); then
     RESPONSE="$(cat "$CACHE_FILE")"
   fi
 fi

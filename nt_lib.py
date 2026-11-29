@@ -172,7 +172,10 @@ class S247:
 
     # -------------------------------------------------------- OAuth API
     def token(self):
-        if not self._tok or time.time() - self._tok_at > 2400:
+        if not self._tok or time.time() - self._tok_at > 1800:
+            # TOKEN_NO_CACHE: always a fresh 60-minute token, never a cached one
+            # that may expire before the next renewal (Jenkins #5, 29 Nov).
+            os.environ["TOKEN_NO_CACHE"] = "1"
             self._tok = S2.get_token()
             self._tok_at = time.time()
         return self._tok
@@ -577,6 +580,9 @@ class ServiceNow(Tool):
 
     def _get(self, path):
         st, js, raw = http(self.url + path, headers=self.h)
+        if "hibernat" in (raw or "")[:3000].lower():
+            # a sleeping developer instance answers 200 with an HTML page
+            raise ToolError("ServiceNow instance is hibernating - wake it up at developer.servicenow.com")
         if st != 200:
             raise ToolError(f"ServiceNow HTTP {st}: {raw[:160]}")
         return (js or {}).get("result")

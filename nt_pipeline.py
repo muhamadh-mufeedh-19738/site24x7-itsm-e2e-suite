@@ -113,6 +113,10 @@ class Results:
         self.events = []
 
     def put(self, cid, integ, status, detail, ticket=None, evidence=None):
+        down = TOOL_DOWN.get((DEF.get(integ) or {}).get("tool"))
+        if status == "DEFECT" and down:
+            status = "BLOCKED"
+            detail = f"{detail} | not a product result: {down}"
         if (cid, integ) in C.KNOWN and status == "DEFECT":
             status = "KNOWN"
             detail = f"{detail} | known: {C.KNOWN[(cid, integ)]}"
@@ -401,6 +405,9 @@ def ticket_text(it, t):
 SEEN = {}
 NOTE_BASE = {}
 SEEN_LOCK = threading.Lock()
+# tool -> reason, while that tool cannot be read (e.g. ServiceNow hibernating):
+# a 'no ticket' found then is BLOCKED (tool down), never a product DEFECT.
+TOOL_DOWN = {}
 
 
 def row_id(row):
@@ -422,7 +429,11 @@ def wait_tickets(ctx, it, marker, since, want=1, timeout=330, events=False, fres
             rows = tool.find_events(marker, since) if events else tool.find(marker, since)
         except N.ToolError as e:
             log(f"    {it.key}: tool read error: {e}")
+            if "hibernat" in str(e).lower():
+                TOOL_DOWN[DEF[it.key]["tool"]] = str(e)[:140]
             rows = []
+        else:
+            TOOL_DOWN.pop(DEF[it.key]["tool"], None)
         if fresh:
             with SEEN_LOCK:
                 old = SEEN.get((it.key, marker), set())
