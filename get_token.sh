@@ -151,7 +151,10 @@ TOKEN_ARGS=(
 CACHE_FILE="${ENV_FILE%.env}.cache.env"
 RESPONSE=""
 if [[ -z "${TOKEN_NO_CACHE:-}" && -s "$CACHE_FILE" ]]; then
-  CACHE_MTIME="$(stat -f %m "$CACHE_FILE" 2>/dev/null || stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0)"
+  # GNU stat (Linux / Jenkins) first, then BSD stat (Mac). On Linux 'stat -f'
+  # prints filesystem text, so the result must be checked to be a number.
+  CACHE_MTIME="$(stat -c %Y "$CACHE_FILE" 2>/dev/null || stat -f %m "$CACHE_FILE" 2>/dev/null || true)"
+  [[ "$CACHE_MTIME" =~ ^[0-9]+$ ]] || CACHE_MTIME=0
   if (( $(date +%s) - CACHE_MTIME < 3000 )); then
     RESPONSE="$(cat "$CACHE_FILE")"
   fi
