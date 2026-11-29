@@ -45,7 +45,7 @@ pipeline {
                     echo "Notes        : ${params.TEST_NOTES ?: '-'}"
                     echo "The real job would test ${picked.size()} integration(s) at level '${level}'."
                     echo '==============================================================='
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} DUMMY ${params.ACCOUNT} · ${level} · ${picked.size()} integ"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} DUMMY ${params.ACCOUNT} | ${level} | ${picked.size()} integ"
                     if (params.TEST_NOTES) { currentBuild.description = params.TEST_NOTES }
                 }
             }

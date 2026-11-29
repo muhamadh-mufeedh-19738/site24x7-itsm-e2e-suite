@@ -288,7 +288,7 @@ pipeline {
                     echo "  integrations : ${env.NT_INTEG}"
                     echo "  run type     : ${params.RUN_TYPE}"
                     echo "  notes        : ${params.TEST_NOTES ?: '-'}"
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} · ${env.NT_LEVEL} · ${env.NT_INTEG}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${env.NT_LEVEL} | ${env.NT_INTEG}"
                 }
             }
         }
