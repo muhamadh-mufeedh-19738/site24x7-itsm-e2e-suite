@@ -55,7 +55,8 @@ def main():
     meta, rows = data.get("meta", {}), data.get("results", [])
     integs = [i for i in meta.get("integrations", []) if i in LABEL]
     cases = {c[0]: c for c in C.CASES}
-    sheet_ids = {c[0] for c in C.CASES if c[0].startswith("NT_")}
+    sheet_ids = {c[0] for c in C.CASES if c[0].startswith("NT_") and not c[0].startswith("NT_CODE_")}
+    code_ids = {c[0] for c in C.CASES if c[0].startswith("NT_CODE_")}
 
     # ---- verdict
     bad = [r for r in rows if r["status"] in ("DEFECT", "BLOCKED")]
@@ -83,10 +84,13 @@ def main():
         b = [r for r in mine if r["id"].startswith("B-")]
         sh = [r for r in mine if r["id"] in sheet_ids]
         sp = sum(1 for r in sh if r["status"] in ("PASS", "INFO"))
+        cr = [r for r in mine if r["id"] in code_ids]
+        cp = sum(1 for r in cr if r["status"] in ("PASS", "INFO"))
         summ.append(
             f"<tr><td><b>{e(LABEL[i])}</b><div class='s'>{e((meta.get('integration_names') or {}).get(i, ''))}</div></td>"
             f"<td>{chip(worst(a)) if a else '-'}</td><td>{chip(worst(b)) if b else '-'}</td>"
-            f"<td>{chip(worst(sh)) if sh else '-'} <span class='s'>{sp} of {len(sh)} pass</span></td></tr>")
+            f"<td>{chip(worst(sh)) if sh else '-'} <span class='s'>{sp} of {len(sh)} pass</span></td>"
+            f"<td>{chip(worst(cr)) if cr else '-'} <span class='s'>{cp} of {len(cr)} pass</span></td></tr>")
 
     # ---- issues, merged across integrations
     groups = {}
@@ -166,7 +170,7 @@ td.id{{white-space:nowrap;font-weight:600}}
 <div class="v {vc}">{e(verdict)}</div>
 {('<div class="v warn">New integration(s) with Notification Template support found, NOT covered by this pipeline yet: '
   + e(', '.join(meta.get('uncovered'))) + '</div>') if meta.get('uncovered') else ''}
-<div class="wrap"><table><tr><th>Integration</th><th>New template</th><th>Existing template</th><th>Sheet cases</th></tr>
+<div class="wrap"><table><tr><th>Integration</th><th>New template</th><th>Existing template</th><th>Sheet cases</th><th>Code review</th></tr>
 {''.join(summ)}</table></div>
 <h2>Needs a look</h2>
 <div class="wrap"><table><tr><th>Result</th><th>Case</th><th>What is checked</th><th>What was seen</th></tr>
@@ -178,7 +182,7 @@ td.id{{white-space:nowrap;font-weight:600}}
 {''.join(folds)}
 <details><summary class="s">Run log</summary><ul class="s">{events}</ul></details>
 <p class="s">New template = made, tested and deleted in this run (A-..). Existing template = kept on the account
-and tested every run (B-..). Sheet cases use the ids of "Notification Template - QA". Check = could not be
+and tested every run (B-..). Sheet cases use the ids of "Notification Template - QA". Code review cases (NT_CODE_..) come from reading the product code (1 Dec). Check = could not be
 decided automatically; Known defect = product issue already reported.</p>
 </main></body></html>"""
     os.makedirs(OUTD, exist_ok=True)

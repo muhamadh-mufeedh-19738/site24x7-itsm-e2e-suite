@@ -375,6 +375,28 @@ class S247:
                          "t": t})
         return rows
 
+    # ---------------------------------------------------------- audit log
+    def audit_rows(self, resource_id, since_dt):
+        """Audit log rows of one item (template id) since since_dt:
+        [{action: Create / Update / Delete, name, type, t}]."""
+        hours = max(1, int((now_utc() - since_dt).total_seconds() // 3600) + 1)
+        url = S3.build_url(self.grid, hours,
+                           f'logtype="Audit logs" and ResourceId="{resource_id}"', page="1-100")
+        st, js, raw = http(url, headers=self.web.h)
+        rows = []
+        for r in S3.extract_entries(js):
+            if str(r.get("resourceid")) != str(resource_id):
+                continue
+            try:
+                t = datetime.fromtimestamp(int(r.get("_zl_timestamp")) / 1000, UTC)
+            except (TypeError, ValueError):
+                continue
+            if t < since_dt - timedelta(seconds=60):
+                continue
+            rows.append({"action": str(r.get("action") or ""), "name": str(r.get("resourcename") or ""),
+                         "type": str(r.get("type") or ""), "t": t})
+        return sorted(rows, key=lambda x: x["t"])
+
 
 # ===================================================== config builder ====
 def _field_entry(f, value):
@@ -729,6 +751,16 @@ class SDP(Tool):
                         "ts": datetime.fromtimestamp(ms / 1000, UTC) if ms else None})
         return sorted(out, key=lambda n: n["ts"] or datetime.min.replace(tzinfo=UTC))
 
+    def resolution(self, rid):
+        """Resolution text of a request ('' when there is none)."""
+        try:
+            r = self._get(f"/requests/{rid}/resolutions").get("resolution") or {}
+        except ToolError as e:
+            if "HTTP 404" in str(e):
+                return ""
+            raise
+        return str(r.get("content") or "")
+
     def is_closed(self, t):
         return norm((t.get("status") or {}).get("name")) in ("closed", "resolved")
 
@@ -883,6 +915,18 @@ class Freshservice(Tool):
 
     def groups(self):
         return self._get("/groups?per_page=100").get("groups") or []
+
+    def requester_email(self, rid):
+        """E-mail of a ticket's requester (a requester or an agent)."""
+        for path, key in ((f"/requesters/{rid}", "requester"), (f"/agents/{rid}", "agent")):
+            try:
+                d = self._get(path).get(key) or {}
+            except ToolError:
+                continue
+            e = d.get("primary_email") or d.get("email")
+            if e:
+                return str(e)
+        return None
 
     def form_fields(self):
         return self._get("/ticket_form_fields").get("ticket_fields") or []

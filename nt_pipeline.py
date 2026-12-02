@@ -27,6 +27,7 @@ import copy
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -784,6 +785,7 @@ def setup(ctx):
     src = source_monitor(ctx)
     for role in ("new", "existing", "values"):
         ensure_monitor(ctx, role, src)
+    code_leftovers(ctx)
     services = s.services()
     coverage_guard(ctx, services)
     if "snowev" in ctx.args.integrations:
@@ -1514,6 +1516,7 @@ def new_track(ctx):
     keys = list(tpl)
     ok, d = link_profile(ctx, mon, [t["tid"] for t in tpl.values()])
     r.note(f"QA NT Profile New linked to the new templates: {ok} ({d})")
+    code_profile_keep(ctx, mon, tpl)
     test_button_check(ctx, tpl, "A-03", "new")
 
     # --- consolidated DOWN by keyword (reason carries quotes) -------------
@@ -1523,19 +1526,23 @@ def new_track(ctx):
         for k in keys:
             r.put("A-04", k, "BLOCKED", f"monitor did not go DOWN ({d})")
     else:
-        verify_state(ctx, "new", tpl, mon, "down", since, cs_for(
+        down1 = verify_state(ctx, "new", tpl, mon, "down", since, cs_for(
             keys,
             create=["A-04", "NT_SDP_021", "NT_SNOW_009", "NT_EVT_002", "NT_HALO_001", "NT_FS_007", "NT_FS_008"],
             fields=["NT_SDP_022", "NT_SDP_024", "NT_SNOW_010", "NT_SNOW_012", "NT_EVT_003", "NT_HALO_003"],
             order=["NT_SDP_026"], free=["NT_SDP_027"], quotes=["NT_SDP_028", "NT_FS_030"],
             special=["NT_EDGE_018"], plain=["NT_SNOW_014", "NT_SNOW_015"],
             leak=["NT_PROF_009"], alertlog=["NT_HALO_001"], no_incident=["NT_EVT_007"]))
+        if "fs" in down1:
+            code_fs_requester(ctx, down1["fs"], tpl["fs"])
         since = N.now_utc()
         drive(ctx, mon, "up")
-        verify_state(ctx, "new", tpl, mon, "up", since, cs_for(
+        up1 = verify_state(ctx, "new", tpl, mon, "up", since, cs_for(
             keys, close=["A-04", "NT_SDP_025", "NT_SNOW_013", "NT_EVT_006", "NT_FS_027"],
             upfmt=["NT_SNOW_013", "NT_FS_028"], plain_up=["NT_SNOW_014", "NT_EVT_008"],
             plain=["NT_EVT_008"], no_incident=["NT_EVT_007"]))
+        if "sdp" in up1:
+            code_sdp_resolution(ctx, up1["sdp"], tpl["sdp"]["marker"])
 
     # --- TROUBLE by keyword -----------------------------------------------
     since = N.now_utc()
@@ -2258,6 +2265,655 @@ def values_track(ctx):
         s.delete_template(t["tid"])
 
 
+# ===================================== code review cases (1 Dec) =========
+# NT_CODE_001..015: behaviours found by reading the product code, not in
+# the QA sheet. Only "QA NT ..." items are used; anything a case changes is
+# put back at the end of the case, anything it creates is deleted.
+CODE_TOKENS4 = ("$NOTREAL", "$monitorname", "$STATUS_X")
+HIDDEN5 = ("MONITOR_ID", "GROUP_TAGS", "FAILED_ATTRIBUTES", "INCIDENT_TIME_ISO", "ALERT_TIME_ISO")
+FAKE_ID = "123456789012345"
+
+
+def code_description(mk, with4=True):
+    parts = [f"[{mk}] Code review checks"]
+    if with4:
+        parts.append("U4: $NOTREAL and $monitorname and $STATUS_X end4")
+    parts += ["MID: $MONITOR_ID", "GT: $GROUP_TAGS", "FA: $FAILED_ATTRIBUTES",
+              "ITI: $INCIDENT_TIME_ISO", "ATI: $ALERT_TIME_ISO",
+              "KEEP006A free text line\nFailed child:\n$FAILED_CHILD_RESOURCE\nKEEP006D after the empty value",
+              f"END-{mk}"]
+    return "\n\n".join(parts)
+
+
+def split_text(it, t):
+    """(subject, description) of a ticket, HTML removed."""
+    title = str(t.get(it.title) or "") if it.title else ""
+    full = ticket_text(it, t)
+    desc = full[len(title) + 1:] if it.title else full
+    if it.key in HTML_TOOLS:
+        return N.strip_html(title), N.strip_html(desc)
+    return title, desc
+
+
+def ok_code(data):
+    code = data.get("response_code")
+    return isinstance(code, int) and 200 <= code < 300
+
+
+def svc_ids(d):
+    out = []
+    for k in ("thirdparty_service_id", "thirdparty_services", "service_ids"):
+        v = d.get(k)
+        if isinstance(v, (str, int)):
+            v = [v]
+        for x in v or []:
+            out.append(str(x.get("service_id") if isinstance(x, dict) else x))
+    return sorted(set(out))
+
+
+def snow_body(d):
+    return {k: v for k, v in d.items() if k not in ("service_id", "service_status", "is_edit_allowed")}
+
+
+def code_leftovers(ctx):
+    """A run stopped in the middle of NT_CODE_008 / NT_CODE_009 may have left
+    TROUBLE alerts off on our own integration, or the temporary integration."""
+    s, a = ctx.s, ctx.assets
+    pend = a.pop("code008_restore", None)
+    if pend:
+        c, b = s.w("GET", f"/integration/service_now/{pend['sid']}")
+        d = b.get("data") or {}
+        if d:
+            body = snow_body(d)
+            body["trouble_alert"] = True if pend.get("trouble_alert") is None else pend["trouble_alert"]
+            c2, _ = s.w("PUT", f"/integration/service_now/{pend['sid']}", body)
+            ctx.res.note(f"put back TROUBLE alerts on {d.get('name')} (left off by a stopped run): HTTP {c2}")
+    tmp = a.pop("code_temp_service", None)
+    if tmp:
+        c, _ = s.w("DELETE", f"/integration/thirdparty_service/{tmp}")
+        ctx.res.note(f"removed the temporary integration {tmp} left by a stopped run: HTTP {c}")
+    if pend or tmp:
+        save_assets(a)
+
+
+# ------------------------------------------------------ every run (B) ---
+def code_profile_keep(ctx, mon, tpl):
+    """NT_CODE_001: a profile update that does not send the template list
+    must keep the profile's template links (ProfileHandlerUtil deletes all
+    links and adds back only what is sent)."""
+    s, r = ctx.s, ctx.res
+    c, p = s.profile(mon["np"])
+    if not p:
+        for k in tpl:
+            r.put("NT_CODE_001", k, "BLOCKED", f"profile unreadable (HTTP {c})")
+        return
+    before = sorted(map(str, p.get("notificationTemplates") or []))
+    body = copy.deepcopy(p)
+    body.pop("notificationTemplates", None)
+    cu, bu = s.save_profile(mon["np"], body)
+    c2, back = s.profile(mon["np"])
+    after = sorted(map(str, back.get("notificationTemplates") or []))
+    lost = [x for x in before if x not in after]
+    for k, t in tpl.items():
+        gone = t["tid"] in lost
+        st = "DEFECT" if gone else "PASS" if cu == 200 else "BLOCKED"
+        r.put("NT_CODE_001", k, st,
+              f"profile saved through the API without the template list (HTTP {cu}"
+              f"{'' if cu == 200 else ' ' + str(bu.get('message'))[:60]}): template links before "
+              f"{len(before)}, after {len(after)}; this template {'LOST its link' if gone else 'still linked'}")
+    if lost:
+        ok, d = link_profile(ctx, mon, before)
+        r.note(f"QA NT Profile New links put back after NT_CODE_001: {ok} ({d})")
+
+
+def code_sdp_resolution(ctx, tk, marker):
+    """NT_CODE_003: SDP OD resolution on UP is plain text."""
+    r = ctx.res
+    try:
+        text = ctx.tools["sdp"].resolution(tk.get("id"))
+    except N.ToolError as e:
+        r.put("NT_CODE_003", "sdp", "BLOCKED", f"resolution unreadable: {e}")
+        return
+    text = N.strip_html(text).strip()
+    raw = text.startswith("{") or '"content"' in text or '"resolution"' in text
+    st = "DEFECT" if not text or raw else "PASS"
+    r.put("NT_CODE_003", "sdp", st,
+          f"UP resolution is {'EMPTY' if not text else 'RAW JSON' if raw else 'plain text'}; "
+          f"has the template text: {marker in text}; starts: {text[:120]!r}", ctx.tools["sdp"].ref(tk))
+
+
+def code_fs_requester(ctx, tk, t):
+    """NT_CODE_012: who the Freshservice ticket is raised by."""
+    r, it = ctx.res, ctx.its["fs"]
+    rid = tk.get("requester_id")
+    try:
+        email = ctx.tools["fs"].requester_email(rid) if rid else None
+    except N.ToolError:
+        email = None
+    fld = next((n for n in ("requester_id", "email", "requester") if n in it.fields()), None)
+    want = (t.get("values") or {}).get(fld) if fld else None
+    who = email or (f"requester id {rid}" if rid else "no requester")
+    if want:
+        okr = str(want) in (str(rid), str(email))
+        r.put("NT_CODE_012", "fs", "PASS" if okr else "DEFECT",
+              f"template requester {want}; ticket raised by {who}", ref(ctx, it, tk))
+        return
+    dflt = bool(email) and "noreply@site24x7.com" in email.lower()
+    r.put("NT_CODE_012", "fs", "INFO",
+          f"template sets no requester{'' if fld else ' (the form offers no requester field)'}; "
+          f"ticket raised by {who}" + (" (the Site24x7 default)" if dflt else ""), ref(ctx, it, tk))
+
+
+def code_audit(ctx):
+    """NT_CODE_015: audit entries of the New templates (made, edited and
+    deleted in this run)."""
+    s, r = ctx.s, ctx.res
+    tpl = getattr(ctx, "new_tpl", {}) or {}
+    if not tpl:
+        return
+    time.sleep(20)
+    for k, t in tpl.items():
+        it = ctx.its[k]
+        name = f"QA NT New - {it.label} - {ctx.run}"
+        rows = []
+        for _ in range(4):
+            try:
+                rows = s.audit_rows(t["tid"], ctx.started)
+            except Exception as e:  # noqa: BLE001
+                log(f"    audit log read failed: {e}")
+                rows = []
+            if {"Create", "Update", "Delete"} <= {x["action"] for x in rows}:
+                break
+            time.sleep(30)
+        acts = [x["action"] for x in rows]
+        probs = [f"no {a} entry" for a in ("Create", "Update", "Delete") if a not in acts]
+        no_name = [x["action"] for x in rows if x["name"] != name]
+        if no_name:
+            probs.append(f"entries without the template name: {no_name}")
+        r.put("NT_CODE_015", k, "DEFECT" if probs else "PASS",
+              f"audit log entries: {acts or 'none'}; {'; '.join(probs) or 'each has the template name'}")
+
+
+# ---------------------------------------------------------- Full (F) ----
+def code_track(ctx):
+    """NT_CODE_002, 004 to 011, 013, 014 on monitor New, after the other
+    tracks are done (nothing else uses that monitor then)."""
+    s = ctx.s
+    mon = ctx.assets["monitors"]["new"]
+    made = []
+    big = threading.Thread(target=_safe, args=(ctx, lambda c: code_large(c, made)), name="code_large")
+    big.start()          # Test-button only: runs next to the real-alert cycles
+    try:
+        tpl = code_templates(ctx, made)
+        if tpl:
+            code_cycle_text(ctx, mon, tpl)
+            code_two_templates(ctx, mon, tpl, made)
+            code_trouble_off(ctx, mon, tpl)
+            big.join()
+            code_test_unmapped(ctx, tpl)
+            code_temp_integration(ctx, mon, tpl, made)
+        big.join()
+        code_api_errors(ctx, mon)
+    finally:
+        big.join()
+        link_profile(ctx, mon, [])
+        for tid in made:
+            s.delete_template(tid)
+
+
+def code_large(ctx, made):
+    """NT_CODE_002: about 7 KB of template data (the database column is 1024
+    characters, the read-back is capped at 6594, the API allows 200 KB)."""
+    s, r = ctx.s, ctx.res
+    filler = "\n".join(f"Line {i:03d}: large template filler text to pass the size limits." for i in range(1, 121))
+    for key, it in ctx.its.items():
+        mk = ctx.mark(it, "L")
+        v = minimal_values(it, mk)
+        v[it.desc] = f"[{mk}] Large template start\n{filler}\nEND-{mk}"
+        cfg = it.cfg(v)
+        size = len(json.dumps(cfg))
+        c, b, sec = s.add_template(it.body(f"QA NT Large - {it.label} - {ctx.run}", cfg))
+        tid = (b.get("data") or {}).get("template_id")
+        if not tid:
+            msg = str(b.get("message") or "")
+            generic = c in (500, None) or not msg or ("error occurred" in msg.lower() and len(msg) < 30)
+            r.put("NT_CODE_002", key, "DEFECT" if generic else "INFO",
+                  f"{size} characters of template data refused: HTTP {c} '{msg[:100]}'")
+            continue
+        made.append(str(tid))
+        c2, got, _ = s.template(tid)
+        cj = got.get("config_json")
+        same = cj == cfg
+        back = len(cj if isinstance(cj, str) else json.dumps(cj)) if cj is not None else 0
+        since = N.now_utc()
+        c3, data, whole = s.test_button(it.svc_id, tid)
+        rows = wait_tickets(ctx, it, mk, since, events=(key == "snowev"), timeout=240) if ok_code(data) else []
+        tk = full_ticket(ctx, it, rows[-1]) if rows else {}
+        _, desc = split_text(it, tk) if rows else ("", "")
+        probs, note = [], ""
+        if not same:
+            probs.append(f"read back DIFFERS: sent {size} characters, got {back}")
+        if not rows:
+            probs.append(f"test button: {data.get('message') or whole.get('message')} "
+                         f"(code {data.get('response_code')}); no ticket with the template")
+        elif f"END-{mk}" not in desc:
+            if DEF[key]["tool"] == "snow" and len(desc) >= 3900:
+                note = f"ticket text cut at {len(desc)} characters by the ServiceNow field size (not Site24x7)"
+            else:
+                probs.append(f"ticket text cut: {len(desc)} characters, the end line is missing")
+        st = "DEFECT" if probs else "INFO" if note else "PASS"
+        r.put("NT_CODE_002", key, st,
+              f"{size} characters saved in {sec}s; read back {'complete' if same else 'NOT complete'}; "
+              f"{'; '.join(probs + ([note] if note else [])) or 'ticket has every line'}",
+              ref(ctx, it, tk) if rows else None)
+
+
+def code_templates(ctx, made):
+    """One 'QA NT Code' template per integration for NT_CODE_004 / 005 /
+    006 / 014. If the server refuses the unknown placeholders at save, that
+    is NT_CODE_004's result and the rest is saved without them."""
+    s, r = ctx.s, ctx.res
+    out = {}
+    for key, it in ctx.its.items():
+        mk = ctx.mark(it, "C")
+        mapping = mapping_for(it)
+        if key == "snowev":     # NT_CODE_014: DOWN row only, no UP / other rows
+            mapping = {g: [row for row in rows if row[0] == "down"] for g, rows in mapping.items()}
+        name = f"QA NT Code - {it.label} - {ctx.run}"
+        tid, with4 = None, True
+        for with4 in (True, False):
+            values = rich_values(it, mk)
+            if it.title:
+                values[it.title] = (f"[{mk}] $NOTREAL $monitorname $STATUS_X $MONITORNAME" if with4
+                                    else f"[{mk}] $MONITORNAME is $STATUS")
+            values[it.desc] = code_description(mk, with4)
+            cfg = it.cfg(values, mapping)
+            c, b, _ = s.add_template(it.body(name, cfg))
+            tid = (b.get("data") or {}).get("template_id")
+            if tid:
+                break
+            if with4:
+                msg = str(b.get("message") or "")
+                generic = c in (500, None) or not msg or ("error occurred" in msg.lower() and len(msg) < 30)
+                r.put("NT_CODE_004", key, "DEFECT" if generic else "PASS",
+                      f"template with unknown placeholders refused at save: HTTP {c} '{msg[:100]}'")
+        if not tid:
+            for cid in ("NT_CODE_005", "NT_CODE_006", "NT_CODE_007", "NT_CODE_011") + \
+                    (("NT_CODE_014",) if key == "snowev" else ()):
+                r.put(cid, key, "BLOCKED", f"code template refused: HTTP {c} {b.get('message')}")
+            continue
+        made.append(str(tid))
+        out[key] = {"tid": str(tid), "marker": mk, "values": values, "mapping": mapping,
+                    "cfg": cfg, "with4": with4, "name": name}
+    return out
+
+
+def code_cycle_text(ctx, mon, tpl):
+    """One real DOWN / UP: NT_CODE_004, 005, 006 on DOWN, NT_CODE_014 on UP."""
+    r = ctx.res
+    link_profile(ctx, mon, [t["tid"] for t in tpl.values()])
+    since = N.now_utc()
+    if not drive(ctx, mon, "down", "rt")[0]:
+        for k, t in tpl.items():
+            for cid in ("NT_CODE_004", "NT_CODE_005", "NT_CODE_006"):
+                if cid != "NT_CODE_004" or t["with4"]:
+                    r.put(cid, k, "BLOCKED", "monitor did not go DOWN")
+            if k == "snowev":
+                r.put("NT_CODE_014", k, "BLOCKED", "monitor did not go DOWN")
+        drive(ctx, mon, "up")
+        return
+    for k, t in tpl.items():
+        it = ctx.its[k]
+        rows = wait_tickets(ctx, it, t["marker"], since, events=(k == "snowev"), fresh=True)
+        if not rows:
+            for cid in ("NT_CODE_004", "NT_CODE_005", "NT_CODE_006"):
+                if cid != "NT_CODE_004" or t["with4"]:
+                    r.put(cid, k, "DEFECT", f"DOWN: no ticket with the code template text in {it.label}")
+            continue
+        remember(it, t["marker"], rows)
+        tk = full_ticket(ctx, it, rows[-1])
+        tref = ref(ctx, it, tk)
+        title, desc = split_text(it, tk)
+        # NT_CODE_004
+        if t["with4"]:
+            def left(txt):
+                out = [x for x in CODE_TOKENS4 if x in txt]
+                if "DOWN_X" in txt:
+                    out.append("$STATUS_X shown as DOWN_X")
+                return out
+            lt, ld = left(title), left(desc)
+            u4 = re.search(r"U4:[ \t]*([^\n]*)", desc)
+            r.put("NT_CODE_004", k, "DEFECT" if lt or ld else "PASS",
+                  (f"subject: {lt or 'clean'} ({title[:90]!r}); " if it.title else "")
+                  + f"description: {ld or 'clean'} (line shown: {u4.group(1)[:90] if u4 else 'removed'!r})", tref)
+        # NT_CODE_005
+        probs = [f"${p} not replaced" for p in HIDDEN5 if "$" + p in desc]
+        m = re.search(r"MID:[ \t]*(\S+)", desc)
+        if not m or m.group(1) != str(mon["mid"]):
+            probs.append(f"$MONITOR_ID gave {m.group(1) if m else 'nothing'}, expected {mon['mid']}")
+        for lab, p in (("ITI", "INCIDENT_TIME_ISO"), ("ATI", "ALERT_TIME_ISO")):
+            m = re.search(lab + r":[ \t]*(\S+)", desc)
+            if not (m and re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", m.group(1))):
+                probs.append(f"${p} gave {m.group(1) if m else 'nothing'} (ISO time expected)")
+        extra = []
+        for lab in ("GT", "FA"):
+            m = re.search(lab + r":[ \t]*([^\n]*)", desc)
+            extra.append(f"{lab}={m.group(1)[:40]!r}" if m else f"{lab} line removed (empty)")
+        r.put("NT_CODE_005", k, "DEFECT" if probs else "PASS",
+              f"{'; '.join(probs) or 'MONITOR_ID and the ISO times replaced'}; {', '.join(extra)}", tref)
+        # NT_CODE_006
+        a, d = "KEEP006A" in desc, "KEEP006D" in desc
+        lab = "Failed child:" in desc
+        m = re.search(r"Failed child:[ \t]*\n[ \t]*([^\n]+)", desc)
+        child = m.group(1).strip() if m and not m.group(1).strip().startswith("KEEP006D") else ""
+        if child:
+            r.put("NT_CODE_006", k, "INCONCLUSIVE",
+                  f"$FAILED_CHILD_RESOURCE had a value ({child[:60]!r}), so the empty case did not happen", tref)
+        else:
+            r.put("NT_CODE_006", k, "PASS" if a and d else "DEFECT",
+                  f"line above the label kept: {a}; line after the empty value kept: {d}; "
+                  f"label 'Failed child:' {'kept' if lab else 'removed (label of an empty value)'}", tref)
+    since = N.now_utc()
+    drive(ctx, mon, "up")
+    if "snowev" in tpl:
+        ev, t = ctx.its["snowev"], tpl["snowev"]
+        deadline, evs = time.time() + 300, []
+        while time.time() < deadline:
+            evs = wait_tickets(ctx, ev, t["marker"], since, events=True, timeout=1)
+            if any(str(x.get("severity")) in ("0", "5") for x in evs):
+                break
+            time.sleep(20)
+        sev = [str(x.get("severity")) for x in evs]
+        okc = any(x in ("0", "5") for x in sev)
+        r.put("NT_CODE_014", "snowev", "PASS" if okc else "DEFECT",
+              f"template has a DOWN row only; UP events {len(evs)}, severities {sev or 'none'} "
+              f"(0 = Clear, 5 = OK): alert {'cleared' if okc else 'NOT cleared'}")
+
+
+def code_two_templates(ctx, mon, tpl, made):
+    """NT_CODE_007: two templates of one integration in one profile."""
+    s, r = ctx.s, ctx.res
+    second = {}
+    for k, t in tpl.items():
+        it = ctx.its[k]
+        mk2 = ctx.mark(it, "T2")
+        v = minimal_values(it, mk2)
+        v[it.desc] = f"[{mk2}] second template of the same integration"
+        c, b, _ = s.add_template(it.body(f"QA NT Second - {it.label} - {ctx.run}", it.cfg(v, mapping_for(it))))
+        tid2 = (b.get("data") or {}).get("template_id")
+        if not tid2:
+            r.put("NT_CODE_007", k, "BLOCKED", f"second template refused: HTTP {c} {b.get('message')}")
+            continue
+        made.append(str(tid2))
+        second[k] = {"tid": str(tid2), "marker": mk2}
+    if not second:
+        return
+    c, p = s.profile(mon["np"])
+    tids = [tpl[k]["tid"] for k in tpl] + [x["tid"] for x in second.values()]
+    cs, bs = s.save_profile(mon["np"], p, templates=tids)
+    c2, back = s.profile(mon["np"])
+    got = set(map(str, back.get("notificationTemplates") or []))
+    both = {k for k in second if tpl[k]["tid"] in got and second[k]["tid"] in got}
+    for k in second:
+        if k not in both:
+            r.put("NT_CODE_007", k, "PASS",
+                  f"the API did not keep both templates of one integration (save HTTP {cs} "
+                  f"'{str(bs.get('message'))[:60]}'; linked {sorted(got)})")
+    if not both:
+        return
+    since = N.now_utc()
+    reached = drive(ctx, mon, "down", "rt")[0]
+    for k in both:
+        it = ctx.its[k]
+        if not reached:
+            r.put("NT_CODE_007", k, "BLOCKED", "monitor did not go DOWN")
+            continue
+        ev = k == "snowev"
+        r1 = wait_tickets(ctx, it, tpl[k]["marker"], since, events=ev, fresh=True, timeout=200)
+        r2 = wait_tickets(ctx, it, second[k]["marker"], since, events=ev, fresh=True, timeout=60 if r1 else 200)
+        remember(it, tpl[k]["marker"], r1)
+        remember(it, second[k]["marker"], r2)
+        if not r1 and not r2:
+            st, d = "DEFECT", "no ticket from either template"
+        elif r1 and r2:
+            st, d = "DEFECT", "BOTH templates applied (two tickets for one alert)"
+        elif r2:
+            st, d = "PASS", "only the newest template applied (the screen also keeps the newest)"
+        else:
+            st, d = "INFO", "only the OLDER template applied; the screen would keep the newest"
+        tk = full_ticket(ctx, it, (r2 or r1)[-1]) if (r1 or r2) else None
+        r.put("NT_CODE_007", k, st, f"both linked; DOWN: {d}", ref(ctx, it, tk) if tk else None)
+    drive(ctx, mon, "up")
+    link_profile(ctx, mon, [t["tid"] for t in tpl.values()])
+
+
+def code_trouble_off(ctx, mon, tpl):
+    """NT_CODE_008: our own 'QA NT ServiceNow Incident' with TROUBLE alerts
+    off. The setting is put back at the end (also after a stopped run)."""
+    s, r = ctx.s, ctx.res
+    it, t = ctx.its.get("snow"), tpl.get("snow")
+    if not it or not t:
+        return
+    sid = it.svc_id
+    c, b = s.w("GET", f"/integration/service_now/{sid}")
+    d = b.get("data") or {}
+    if not d:
+        r.put("NT_CODE_008", "snow", "BLOCKED", f"integration unreadable (HTTP {c})")
+        return
+    body = snow_body(d)
+    orig = d.get("trouble_alert")
+    ctx.assets["code008_restore"] = {"sid": sid, "trouble_alert": orig}
+    save_assets(ctx.assets)
+    try:
+        body["trouble_alert"] = False
+        c1, b1 = s.w("PUT", f"/integration/service_now/{sid}", body)
+        c2, b2 = s.w("GET", f"/integration/service_now/{sid}")
+        now_off = (b2.get("data") or {}).get("trouble_alert") in (False, "false", 0, "0")
+        if c1 != 200 or not now_off:
+            r.put("NT_CODE_008", "snow", "BLOCKED",
+                  f"could not switch TROUBLE alerts off: HTTP {c1} {str(b1.get('message'))[:80]}")
+            return
+        r.note(f"{it.svc_name}: TROUBLE alerts switched OFF for NT_CODE_008 (was {orig})")
+        link_profile(ctx, mon, [x["tid"] for x in tpl.values()])
+        since = N.now_utc()
+        if not drive(ctx, mon, "trouble", "kw")[0]:
+            r.put("NT_CODE_008", "snow", "BLOCKED", "monitor did not go TROUBLE")
+            return
+        time.sleep(150)
+        try:
+            incs = ctx.tools["snow"].find(t["marker"], since)
+        except N.ToolError as e:
+            r.put("NT_CODE_008", "snow", "BLOCKED", f"ServiceNow unreadable: {e}")
+            return
+        with SEEN_LOCK:
+            old = SEEN.get(("snow", t["marker"]), set())
+        incs = [x for x in incs if row_id(x) not in old]
+        mine = [x for x in alert_rows(ctx, mon, since) if x["to"] == it.svc_name]
+        r.put("NT_CODE_008", "snow", "DEFECT" if incs else "PASS",
+              f"TROUBLE with the integration's TROUBLE alerts off and a TROUBLE mapping row: "
+              f"incidents {len(incs)} (want 0); alert log rows for {it.svc_name}: {len(mine)}",
+              incs[0].get("number") if incs else None)
+    finally:
+        body["trouble_alert"] = True if orig is None else orig
+        c3, _ = s.w("PUT", f"/integration/service_now/{sid}", body)
+        r.note(f"{it.svc_name}: TROUBLE alerts put back to {body['trouble_alert']} (HTTP {c3})")
+        if c3 == 200:
+            ctx.assets.pop("code008_restore", None)
+            save_assets(ctx.assets)
+        drive(ctx, mon, "up")
+
+
+def code_test_unmapped(ctx, tpl):
+    """NT_CODE_011: Test button with a template of another integration."""
+    s, r = ctx.s, ctx.res
+    for k in tpl:
+        it = ctx.its[k]
+        other = next((o for o in tpl if ctx.its[o].type != it.type), None)
+        if not other:
+            r.put("NT_CODE_011", k, "BLOCKED", "needs a second integration type in this run")
+            continue
+        c, data, whole = s.test_button(it.svc_id, tpl[other]["tid"])
+        msg = data.get("message") or whole.get("message")
+        if ok_code(data):
+            r.put("NT_CODE_011", k, "DEFECT",
+                  f"Test on {it.label} with the {ctx.its[other].label} template said Success "
+                  f"(a normal test alert was sent instead of an error): {str(msg)[:80]}")
+        else:
+            r.put("NT_CODE_011", k, "PASS",
+                  f"Test on {it.label} with the {ctx.its[other].label} template refused: "
+                  f"{str(msg)[:100]} (code {data.get('response_code') or c})")
+
+
+def code_temp_integration(ctx, mon, tpl, made):
+    """NT_CODE_013 and NT_CODE_009 on a temporary ServiceNow Incident
+    integration 'QA NT Temp - <run>', deleted by the case itself."""
+    s, r = ctx.s, ctx.res
+    it, t = ctx.its.get("snow"), tpl.get("snow")
+    if not it or not t:
+        return
+    c, b = s.w("GET", f"/integration/service_now/{it.svc_id}")
+    d = b.get("data") or {}
+    body = {k: v for k, v in snow_body(d).items() if k != "type"}
+    body.update({"name": f"QA NT Temp - {ctx.run}", "is_incident_api": 1, "selection_type": 2,
+                 "monitors": [ctx.assets["monitors"]["values"]["mid"]]})
+    c, b = s.w("POST", "/integration/service_now", body)
+    tmp = str((b.get("data") or {}).get("service_id") or "")
+    if not tmp:
+        for cid in ("NT_CODE_013", "NT_CODE_009"):
+            r.put(cid, "snow", "BLOCKED", f"could not add the temporary integration: HTTP {c} {b.get('message')}")
+        return
+    ctx.assets["code_temp_service"] = tmp
+    save_assets(ctx.assets)
+    r.note(f"created temporary integration QA NT Temp - {ctx.run} ({tmp})")
+    try:
+        # NT_CODE_013: move the template to the temporary integration
+        b13 = it.body(t["name"], t["cfg"])
+        b13["thirdparty_service_id"] = [tmp]
+        c1, b1, _ = s.edit_template(t["tid"], b13)
+        c2, got, _ = s.template(t["tid"])
+        back = svc_ids(got)
+        since = N.now_utc()
+        cn, dn, wn = s.test_button(tmp, t["tid"])
+        rn = wait_tickets(ctx, it, t["marker"], since, fresh=True, timeout=240) if ok_code(dn) else []
+        remember(it, t["marker"], rn)
+        since = N.now_utc()
+        co, do, wo = s.test_button(it.svc_id, t["tid"])
+        ro = wait_tickets(ctx, it, t["marker"], since, fresh=True, timeout=120) if ok_code(do) else []
+        remember(it, t["marker"], ro)
+        probs = []
+        if c1 != 200:
+            probs.append(f"edit refused: HTTP {c1} {str(b1.get('message'))[:60]}")
+        if back and (tmp not in back or it.svc_id in back):
+            probs.append(f"read back integrations {back} (want only {tmp})")
+        if not rn:
+            probs.append(f"new integration's Test: {dn.get('message') or wn.get('message')}; no ticket with the template")
+        if ro:
+            probs.append("the OLD integration still used the template")
+        old = ("refused" if not ok_code(do) else "Success with default content (see NT_CODE_011)") if not ro else "used the template"
+        r.put("NT_CODE_013", "snow", "DEFECT" if probs else "PASS",
+              f"template moved to the temporary integration; {'; '.join(probs) or 'the new integration uses it'}; "
+              f"old integration's Test: {old}", ref(ctx, it, full_ticket(ctx, it, rn[-1])) if rn else None)
+        s.edit_template(t["tid"], it.body(t["name"], t["cfg"]))     # put it back
+        # NT_CODE_009: delete the integration while its template is linked
+        mk9 = ctx.mark(it, "D9")
+        b9 = it.body(f"QA NT TempDel - {ctx.run}", it.cfg(minimal_values(it, mk9)))
+        b9["thirdparty_service_id"] = [tmp]
+        c9, bb9, _ = s.add_template(b9)
+        tid9 = str((bb9.get("data") or {}).get("template_id") or "")
+        if not tid9:
+            r.put("NT_CODE_009", "snow", "BLOCKED", f"template on the temporary integration refused: HTTP {c9} {bb9.get('message')}")
+            return
+        okl, dl = link_profile(ctx, mon, [tid9, t["tid"]])
+        started = N.now_utc()
+        cd, bd = s.w("DELETE", f"/integration/thirdparty_service/{tmp}")
+        if cd == 200:
+            ctx.assets.pop("code_temp_service", None)
+            save_assets(ctx.assets)
+        time.sleep(5)
+        cg, g9, _ = s.template(tid9)
+        gone = not g9.get("template_id")
+        cp, p = s.profile(mon["np"])
+        links = set(map(str, p.get("notificationTemplates") or []))
+        probs = []
+        if cd != 200:
+            probs.append(f"integration delete HTTP {cd} {str(bd.get('message'))[:60]}")
+        if not gone:
+            probs.append("its template is still there")
+            made.append(tid9)
+        if tid9 in links:
+            probs.append("the profile still links the deleted template")
+        if t["tid"] not in links:
+            probs.append("the OTHER template lost its profile link")
+        try:
+            acts = [x["action"] for x in s.audit_rows(tid9, started)]
+        except Exception:  # noqa: BLE001
+            acts = []
+        r.put("NT_CODE_009", "snow", "DEFECT" if probs else "PASS",
+              f"both templates linked first ({okl}); integration deleted: "
+              f"{'; '.join(probs) or 'its template and its link are gone, the other link stays'}; "
+              f"audit Delete entry for the template: {'yes' if 'Delete' in acts else 'no'}")
+    finally:
+        left = ctx.assets.pop("code_temp_service", None)
+        if left:
+            s.w("DELETE", f"/integration/thirdparty_service/{left}")
+            save_assets(ctx.assets)
+
+
+def code_api_errors(ctx, mon):
+    """NT_CODE_010: wrong API calls get a clear error, never 500, and
+    leave nothing behind."""
+    s, r = ctx.s, ctx.res
+    if not ctx.its:
+        return
+    first = next(iter(ctx.its.values()))
+    shared, notes = [], []
+    gb = first.body(f"QA NT Ghost - {ctx.run}", first.cfg(minimal_values(first, ctx.mark(first, "G"))))
+    c, b, _ = s.edit_template(FAKE_ID, gb)
+    tries = [("edit an unknown id", c, b)]
+    c, b = s.delete_template(FAKE_ID)
+    tries.append(("delete an unknown id", c, b))
+    c, d, b = s.template(FAKE_ID)
+    tries.append(("read an unknown id", c, b))
+    for label, c, b in tries:
+        msg = str(b.get("message") or "")[:60]
+        if c in (None, 500):
+            shared.append(f"{label}: HTTP {c} '{msg}'")
+        elif 200 <= c < 300:
+            shared.append(f"{label}: HTTP {c} accepted / no error")
+        else:
+            notes.append(f"{label}: HTTP {c} '{msg}'")
+    c, p = s.profile(mon["np"])
+    before = sorted(map(str, p.get("notificationTemplates") or []))
+    cp, bp = s.save_profile(mon["np"], p, templates=[FAKE_ID])
+    c2, back = s.profile(mon["np"])
+    after = sorted(map(str, back.get("notificationTemplates") or []))
+    if FAKE_ID in after:
+        shared.append("profile saved with a template id that does not exist")
+    elif cp in (None, 500):
+        shared.append(f"profile with an unknown template id: HTTP {cp} '{str(bp.get('message'))[:60]}'")
+    else:
+        notes.append(f"profile with an unknown template id: HTTP {cp} '{str(bp.get('message'))[:60]}'")
+    if after != before:
+        notes.append(f"profile links changed {before} -> {after}, put back")
+        link_profile(ctx, mon, before)
+    for k, it in ctx.its.items():
+        b0 = it.body(f"QA NT NoInteg - {ctx.run}", it.cfg(minimal_values(it, ctx.mark(it, "O"))))
+        b0["thirdparty_service_id"] = []
+        c, b, _ = s.add_template(b0)
+        tid = (b.get("data") or {}).get("template_id")
+        own, notes_k = [], ""
+        if tid:
+            own.append("template SAVED without an integration (orphan, deleted now)")
+            s.delete_template(tid)
+        elif c in (None, 500):
+            own.append(f"no integration id: HTTP {c} '{str(b.get('message'))[:60]}'")
+        else:
+            notes_k = f"no integration id: HTTP {c} '{str(b.get('message'))[:60]}'"
+        probs = own + shared
+        r.put("NT_CODE_010", k, "DEFECT" if probs else "PASS",
+              "; ".join(probs + ([notes_k] if notes_k else []) + notes)[:1500])
+
+
 # ================================================== EVT_011 (last) =======
 def evt_switch(ctx):
     s, r = ctx.s, ctx.res
@@ -2339,7 +2995,9 @@ def main():
         for t in threads:
             t.join()
         delete_checks(ctx)
+        _safe(ctx, code_audit)
         if ctx.full:
+            _safe(ctx, code_track)
             evt_switch(ctx)
     except Exception as e:  # noqa: BLE001
         log(traceback.format_exc())

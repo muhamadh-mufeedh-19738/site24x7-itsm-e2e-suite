@@ -125,6 +125,22 @@ CASES = [
     ("NT_FS_035", "Freshservice extra fields", ("fs",), "Planned Effort is sent", "F"),
     ("NT_FS_036", "Freshservice errors", ("fs",), "Freshservice's real reason shown when it rejects a ticket", "F"),
     ("NT_FS_037", "Freshservice errors", ("fs",), "Test button limit gives a clear message", "F"),
+    # ------------------------------- code review, 1 Dec (not in the sheet)
+    ("NT_CODE_001", "Code review", ALL, "Profile saved through the API without the template list keeps its template links", "B"),
+    ("NT_CODE_002", "Code review", ALL, "Large template (about 7 KB): saves, reads back complete, ticket gets all of it", "F"),
+    ("NT_CODE_003", "Code review", ("sdp",), "UP: the request's resolution is plain text, not raw JSON and not empty", "B"),
+    ("NT_CODE_004", "Code review", ALL, "Unknown or wrong-case placeholders ($NOTREAL, $monitorname, $STATUS_X): no raw text in subject or description", "F"),
+    ("NT_CODE_005", "Code review", ALL, "Placeholders not in the picker ($MONITOR_ID, $GROUP_TAGS, $FAILED_ATTRIBUTES, ISO times) replaced on a real alert", "F"),
+    ("NT_CODE_006", "Code review", ALL, "Empty placeholder: the text lines around its label are kept", "F"),
+    ("NT_CODE_007", "Code review", ALL, "Two templates of one integration in one profile (API): only one applies, and it is the newest", "F"),
+    ("NT_CODE_008", "Code review", ("snow",), "Integration with TROUBLE alerts off: no ticket on TROUBLE, even with a TROUBLE mapping row", "F"),
+    ("NT_CODE_009", "Code review", ("snow",), "Deleting an integration removes its template and its profile link; other links stay", "F"),
+    ("NT_CODE_010", "Code review", ALL, "API errors: no integration id, unknown template id (edit / delete / read), unknown id in a profile", "F"),
+    ("NT_CODE_011", "Code review", ALL, "Test button with a template of another integration fails clearly", "F"),
+    ("NT_CODE_012", "Code review", ("fs",), "Ticket requester: the template's, otherwise recorded (default noreply@site24x7.com)", "B"),
+    ("NT_CODE_013", "Code review", ("snow",), "Template moved to another integration of the same tool: the new one uses it, the old one does not", "F"),
+    ("NT_CODE_014", "Code review", ("snowev",), "Events template with a DOWN row only: UP still clears the alert", "F"),
+    ("NT_CODE_015", "Code review", ALL, "Audit log has Create, Update and Delete entries with the template name", "B"),
 ]
 
 # Product issues already confirmed in earlier runs (19-22 Nov). A result on
