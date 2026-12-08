@@ -70,6 +70,11 @@ DEF = {
 }
 EVENTS_NAME = "QA NT ServiceNow Events"
 INCIDENT_NAME = "QA NT ServiceNow Incident"
+# Website the QA NT monitors watch. It used to be copied from the source
+# monitor (thehindu.com), which answered "This url is forbidden" on its own
+# during J9 (8 Dec) and sent real DOWN alerts in the middle of the sequence
+# cases. example.com is a small page kept for exactly this kind of use.
+MONITOR_URL = N.env("NT_MONITOR_URL", "https://www.example.com")
 HTML_TOOLS = {"sdp", "halo", "fs", "glpi"}
 IGNORE_TYPES = {51}   # 51 = GLPI (trial only, not in the pipeline)
 
@@ -461,6 +466,21 @@ def ref(ctx, it, t):
     return str(ctx.tool(it).ref(t))
 
 
+def field_of(it, t, f):
+    """A field's value on a ticket. Freshservice keeps custom fields in a
+    custom_fields object; HaloITSM keeps them in a customfields list of
+    {name, value} rows."""
+    got = t.get(f)
+    if got is None and it.key == "fs":
+        got = (t.get("custom_fields") or {}).get(f)
+    if got is None and it.key == "halo":
+        row = next((x for x in t.get("customfields") or []
+                    if isinstance(x, dict) and x.get("name") == f), None)
+        if row:
+            got = row.get("value")
+    return got
+
+
 def check_values(it, t, values, mapping=None, state=None):
     """Field-by-field compare of a ticket with what the template set."""
     bad, good = [], []
@@ -468,9 +488,9 @@ def check_values(it, t, values, mapping=None, state=None):
     for f, exp in (values or {}).items():
         if f in skip or exp in ("", None) or "$" in str(exp):
             continue
-        got = t.get(f)
-        if it.key == "fs" and got is None:
-            got = (t.get("custom_fields") or {}).get(f)
+        if it.key == "snow" and f == "priority":
+            continue        # ServiceNow computes priority from impact x urgency
+        got = field_of(it, t, f)
         lab = next((o.get("label") for o in it.opts(f) if str(o.get("value")) == str(exp)), None)
         (good if N.same(got, exp, lab) else bad).append(
             f"{f}: expected {lab or exp}, got {N.candidates(got)[:2] or 'empty'}")
@@ -482,9 +502,9 @@ def check_values(it, t, values, mapping=None, state=None):
                 for f, exp in outs.items():
                     if f in ("attribute_groups",):
                         continue
-                    got = t.get(f)
-                    if it.key == "fs" and got is None:
-                        got = (t.get("custom_fields") or {}).get(f)
+                    if it.key == "snow" and f == "priority":
+                        continue        # ServiceNow computes priority from impact x urgency
+                    got = field_of(it, t, f)
                     lab = next((x.get("label") for x in out_values(it, gname, f)
                                 if str(x.get("value")) == str(exp)), None)
                     (good if N.same(got, exp, lab) else bad).append(
@@ -614,12 +634,16 @@ def ensure_monitor(ctx, role, src):
     """QA NT monitor + its own threshold and notification profile."""
     s, a = ctx.s, ctx.assets.setdefault("monitors", {})
     name = f"QA NT Monitor {role.title()}"
+    url = MONITOR_URL
     cur = a.get(role)
     if cur:
         c, m = s.monitor(cur["mid"])
-        if m:
+        if m and cur.get("url") == url:
             return cur
-        log(f"  {name}: saved id {cur['mid']} is gone, creating again")
+        if m:
+            log(f"  {name}: website changes from {cur.get('url')} to {url}, updating the monitor")
+        else:
+            log(f"  {name}: saved id {cur['mid']} is gone, creating again")
     # threshold profile (reused by name if an earlier run made it)
     tp_name = f"QA NT RT {role.title()}"
     c, b = s.o("GET", "/api/threshold_profiles")
@@ -652,7 +676,6 @@ def ensure_monitor(ctx, role, src):
         npid = (b.get("data") or {}).get("profile_id")
         if not npid:
             raise RuntimeError(f"notification profile create failed (HTTP {c}): {str(b)[:200]}")
-    url = src.get("website")
     page_kw = S2.derive_keyword(url) or "example"
     mb = {"display_name": name, "type": "URL", "website": url,
           "check_frequency": "1", "timeout": 30, "http_method": "G",
@@ -1651,7 +1674,8 @@ def routes(ctx, mon, tpl, keys):
             sev = [str(e.get("severity")) for e in evs]
             okr = len(evs) >= 4 and sev[-1] in ("0", "5")
             r.put(cid_ev, "snowev", "PASS" if okr else "DEFECT",
-                  f"{name}: events {len(evs)} (want 4), severities {sev}")
+                  f"{name}: events {len(evs)} (want 4 or more, the last one Clear or OK); "
+                  f"severities {sev}, last {sev[-1] if sev else 'none'}")
     link_profile(ctx, mon, [t["tid"] for t in tpl.values()], every_event=False)
 
 
@@ -2605,7 +2629,11 @@ def code_cycle_text(ctx, mon, tpl):
         a, d = "KEEP006A" in desc, "KEEP006D" in desc
         lab = "Failed child:" in desc
         m = re.search(r"Failed child:[ \t]*\n[ \t]*([^\n]+)", desc)
-        child = m.group(1).strip() if m and not m.group(1).strip().startswith("KEEP006D") else ""
+        nxt = m.group(1).strip() if m else ""
+        # The line after the label is our own text when the value is empty:
+        # KEEP006D (kept) or END-<marker> (KEEP006D was removed). Only any
+        # other text is a real value (J9, 8 Dec: END- was misread as a value).
+        child = "" if nxt.startswith(("KEEP006D", "END-")) else nxt
         if child:
             r.put("NT_CODE_006", k, "INCONCLUSIVE",
                   f"$FAILED_CHILD_RESOURCE had a value ({child[:60]!r}), so the empty case did not happen", tref)
