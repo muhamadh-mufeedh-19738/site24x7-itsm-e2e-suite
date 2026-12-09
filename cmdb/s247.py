@@ -18,9 +18,13 @@ CMDB_KEYS = ("cmdb_integration", "cmdb_selection_type", "monitor_types", "action
              "action_on_deletion", "ci_fields_on_suspension", "ci_fields_on_deletion", "associate_ci_id")
 
 
+SNOW_NAME = "QA CMDB ServiceNow"  # the CMDB job's own ServiceNow integration (no tickets: is_incident_api 3 = None)
+SNOW_DROP = ("service_id", "service_status", "is_edit_allowed")
+
+
 class S247:
-    def __init__(self, account, grid_name):
-        self.account, self.grid_name = account, grid_name
+    def __init__(self, account, grid_name, tool="sdpod"):
+        self.account, self.grid_name, self.tool = account, grid_name, tool
         self.dir, self.grid, ck, cs = I.account_ctx(account, grid_name)
         self.api = I.Api(self.grid, ck, cs)
 
@@ -29,10 +33,44 @@ class S247:
             path = path[len("/app/api"):]
         return self.api.call(method, path, body)
 
-    # ---------------- SDP OD integration ----------------
+    # ---------------- the integration under test ----------------
+    # Both tools are returned in one shape: {"service_id", "name", "details": {... CMDB keys ...}}.
+    # SDP OD keeps the CMDB keys under "details"; ServiceNow keeps them at the top level.
+    def snow_services(self):
+        c, b = self.call("GET", "/third_party_services")
+        return [x for x in (b.get("data") or []) if str(x.get("type")) == "11"] if c == 200 else []
+
     def sdpod(self):
-        c, b = self.call("GET", "/integration/sdpod")
-        return (b.get("data") or {}) if c == 200 else None
+        if self.tool == "sdpod":
+            c, b = self.call("GET", "/integration/sdpod")
+            d = (b.get("data") or {}) if c == 200 else None
+            if d:
+                d["name"] = "ServiceDesk Plus Cloud"
+            return d
+        own = [x for x in self.snow_services() if x.get("name") == SNOW_NAME]
+        if not own:
+            return None
+        c, b = self.call("GET", f"/integration/service_now/{own[0]['service_id']}")
+        d = (b.get("data") or {}) if c == 200 else {}
+        return {"service_id": str(own[0]["service_id"]), "name": SNOW_NAME, "details": d} if d else None
+
+    def snow_create(self):
+        """Add 'QA CMDB ServiceNow': same instance and credential profile as an existing ServiceNow
+        integration, ticket type None, no monitors for alerts. Returns (service_id or None, message)."""
+        src = [x for x in self.snow_services() if x.get("name") != SNOW_NAME]
+        if not src:
+            return None, "no ServiceNow integration in this account to copy the instance and credential from"
+        c, b = self.call("GET", f"/integration/service_now/{src[0]['service_id']}")
+        d = (b.get("data") or {}) if c == 200 else {}
+        if not d:
+            return None, f"could not read {src[0].get('name')} (HTTP {c})"
+        body = {k: v for k, v in d.items() if k not in SNOW_DROP + ("type", "monitors", "alert_tags_id")}
+        for k in CMDB_KEYS + ("cmdb_service_id",):
+            body.pop(k, None)
+        body.update({"name": SNOW_NAME, "is_incident_api": 3, "selection_type": 2, "monitors": []})
+        c, b = self.call("POST", "/integration/service_now", body)
+        sid = ((b or {}).get("data") or {}).get("service_id")
+        return (str(sid) if sid else None), f"HTTP {c} {(b or {}).get('message', '')}"
 
     def stored(self):
         d = (self.sdpod() or {}).get("details") or {}
@@ -40,10 +78,14 @@ class S247:
 
     def put_details(self, det):
         d = self.sdpod()
-        body = {k: v for k, v in d.items() if k not in ("details", "service_id")}
-        body["type"] = 4
-        body["details"] = det
-        c, r = self.call("PUT", f"/integration/sdpod/{d['service_id']}", body)
+        if self.tool == "sdpod":
+            body = {k: v for k, v in d.items() if k not in ("details", "service_id", "name")}
+            body["type"] = 4
+            body["details"] = det
+            c, r = self.call("PUT", f"/integration/sdpod/{d['service_id']}", body)
+            return c, (r or {}).get("message")
+        body = {k: v for k, v in det.items() if k not in SNOW_DROP}
+        c, r = self.call("PUT", f"/integration/service_now/{d['service_id']}", body)
         return c, (r or {}).get("message")
 
     def set_cmdb(self, cfg):

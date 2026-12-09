@@ -35,10 +35,15 @@ from cmdb import fields as F  # noqa: E402
 from cmdb import zlogs  # noqa: E402
 from cmdb.s247 import S247  # noqa: E402
 from cmdb.sdpcmdb import Sdp, SdpBlocked, state_name  # noqa: E402
+from cmdb.snowcmdb import Snow, SnowBlocked  # noqa: E402
+from cmdb.s247 import SNOW_NAME  # noqa: E402
 
 LOG_GRID = {"integrations-qa": "s247integrations-qa", "coreweb": "coreweb", "eum-dev": "s247eum_dev",
             "s247integrations": "s247_integrations"}
 PARTS = ["preflight", "sync", "existing", "edits", "follow", "settings", "refuse", "rounds", "final"]
+# ServiceNow step 1: its suspend / delete rounds (4 options incl. Change status) come in step 2
+PARTS_BY_TOOL = {"sdpod": PARTS, "servicenow": ["preflight", "sync", "existing", "edits"]}
+TOOL_NAMES = {"sdpod": "ServiceDesk Plus Cloud (SDP OD)", "servicenow": "ServiceNow"}
 WEB = ["scikit-learn.org", "pytorch.org", "tensorflow.org", "keras.io", "huggingface.co", "opencv.org", "seaborn.pydata.org",
        "plotly.com", "bokeh.org", "dask.org", "ray.io", "airflow.apache.org", "superset.apache.org", "flink.apache.org",
        "hive.apache.org", "hbase.apache.org", "zookeeper.apache.org", "couchdb.apache.org", "solr.apache.org",
@@ -67,15 +72,16 @@ def log(*a):
 class Run:
     def __init__(self, a):
         self.a, self.acct, self.grid_name = a, a.account, a.grid
-        self.s = S247(a.account, a.grid)
+        self.s = S247(a.account, a.grid, a.tool)
+        self.tool_name = TOOL_NAMES[a.tool]
         self.env = itsm.read_env_file(os.path.join(self.s.dir, ".itsm.env"))
         self.lg = LOG_GRID.get(a.grid, a.grid)
         self.pfx = f"CMDB AUTO {a.account}"
         self.rdir = os.path.join(self.s.dir, "reports")
         os.makedirs(self.rdir, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M")
-        self.out = os.path.join(self.rdir, f"cmdb_{stamp}.json")
-        self.R = {"account": a.account, "grid": a.grid, "started": time.strftime("%d %b %Y %H:%M:%S"),
+        self.out = os.path.join(self.rdir, f"cmdb_{stamp}_{a.tool}.json")
+        self.R = {"account": a.account, "grid": a.grid, "tool": a.tool, "started": time.strftime("%d %b %Y %H:%M:%S"),
                   "blockers": [], "cases": [], "monitors": {}}
         self.M = self.R["monitors"]
         self.uid = None
@@ -90,20 +96,30 @@ class Run:
     def preflight(self):
         P = {}
         d = self.s.sdpod()
-        P["integration"] = "found" if d else "MISSING"
-        if not d:
-            self.R["blockers"].append("No ServiceDesk Plus Cloud integration in this account")
-        else:
+        if not d and self.a.tool == "servicenow" and self.a.setup == "readd":
+            if self.a.run:  # Re-add on a full run: the job adds its own integration first
+                sid, msg = self.s.snow_create()
+                log(f"created '{SNOW_NAME}':", sid, msg)
+                P["created"] = f"{SNOW_NAME} {sid or 'NOT created'} ({msg})"
+                d = self.s.sdpod() if sid else None
+            else:
+                P["integration"] = f"not there yet - a full run with Re-add creates '{SNOW_NAME}'"
+        if "integration" not in P:
+            P["integration"] = f"found: {d['name']} ({d['service_id']})" if d else "MISSING"
+        if not d and "not there yet" not in P["integration"]:
+            self.R["blockers"].append(f"No {self.tool_name} integration for the CMDB test in this account"
+                                      + (f" ('{SNOW_NAME}'). Choose Re-add in Jenkins to create it." if self.a.tool == "servicenow" else ""))
+        elif d:
             bk = os.path.join(self.s.dir, f"cmdb_backup_{d['service_id']}_{time.strftime('%Y%m%d_%H%M')}.json")
             json.dump(d, open(bk, "w"), indent=1)
             os.chmod(bk, 0o600)
             P["backup"] = os.path.basename(bk)
             P["cmdb_before"] = self.s.stored()
         try:
-            self.sdp = Sdp(self.env)
+            self.sdp = Snow(self.env) if self.a.tool == "servicenow" else Sdp(self.env)
             self.sdp.check_access()
             P["sdp_cmdb"] = "readable"
-        except SdpBlocked as e:
+        except (SdpBlocked, SnowBlocked) as e:
             P["sdp_cmdb"] = str(e)
             self.R["blockers"].append(str(e))
             self.sdp = None
@@ -131,7 +147,7 @@ class Run:
         cmdb_on = self.R["preflight"].get("cmdb_before", {}).get("cmdb_integration") is True
         self.R["setup"] = self.a.setup
         if self.a.setup == "existing" and not cmdb_on:
-            self.R["blockers"].append("Test existing integration was chosen, but CMDB is not Yes on the SDP OD integration. "
+            self.R["blockers"].append(f"Test existing integration was chosen, but CMDB is not Yes on the {self.tool_name} integration. "
                                       "Choose 'Re-add' in Jenkins, or switch CMDB on and run again.")
             return False
         return True
@@ -192,7 +208,7 @@ class Run:
 
     def ci(self, lab):
         if not self.sdp:
-            return {"blocked": "SDP CMDB not readable"}
+            return {"blocked": f"{self.tool_name} CMDB not readable"}
         m = self.M[lab]
         r = self.sdp.find(m["kind"], self.ci_name(lab))
         if "error" in r:
@@ -203,7 +219,7 @@ class Run:
         cis = [c for c in cis if not (c.get("ci_attributes") or {}).get("txt_monitor_id")
                or str(c["ci_attributes"]["txt_monitor_id"]) == mid]
         return {"exists": bool(cis), "count": len(cis), "ci": cis[0] if cis else None,
-                "state": state_name(cis[0]) if cis else None, "id": cis[0]["id"] if cis else None}
+                "state": (self.sdp.state(cis[0]) if self.a.tool == "servicenow" else state_name(cis[0])) if cis else None, "id": cis[0]["id"] if cis else None}
 
     def act(self, verb, labs, steps):
         if verb.startswith("bulk_"):
@@ -220,7 +236,7 @@ class Run:
                 x = self.ci(lab)
                 if x.get("id"):
                     c, _ = self.sdp.delete(m["kind"], x["id"])
-                    steps.append(f"{now()} hand-deleted CI of {lab} in SDP -> HTTP {c}")
+                    steps.append(f"{now()} hand-deleted CI of {lab} in {self.tool_name} -> HTTP {c}")
                 else:
                     steps.append(f"{now()} hand-delete {lab}: no CI found")
                 continue
@@ -283,6 +299,8 @@ class Run:
         if "error" in r:
             return {"verdict": "BLOCKED", "why": r["error"]}
         ents = r["entries"]
+        if self.a.tool == "servicenow":  # only our own ServiceNow integration's entries
+            ents = [e for e in ents if e.get("integration") == SNOW_NAME]
         fails = [e for e in ents if not (e["message"] or "").startswith("Success")]
         return {"verdict": "FAIL" if fails else ("PASS" if ents else "INFO"),
                 "why": "app log shows a failed CMDB sync" if fails else ("" if ents else "no CMDB_SYNC entry in this window"),
@@ -628,7 +646,7 @@ def write_html(R, path):
     rows = []
     for c in cs:
         detail = "<br>".join(x for x in (check("1 Setting", c.get("setting")), check("2 App log", c.get("applog")),
-                                          check("3 Local logs", c.get("logs")), check("4 CI in SDP", c.get("ci"))) if x)
+                                          check("3 Local logs", c.get("logs")), check("4 CI in tool", c.get("ci"))) if x)
         rows.append(f"<tr><td>{E(c['id'])}</td><td>{E(', '.join(c.get('sheet', [])))}</td><td>{E(c['title'])}"
                     f"{'<br><small>' + E(c['settings_used']) + '</small>' if c.get('settings_used') else ''}</td>"
                     f"<td>{chip(c.get('verdict'))}</td><td><small>{detail}</small></td></tr>")
@@ -643,7 +661,7 @@ code{{font-size:12px;background:#f1f4f6;padding:1px 4px;word-break:break-all}}</
 <p>Integration: <b>{E({"readd": "Re-add (CMDB No -> Yes, then test)", "existing": "Test existing (as saved)"}.get(R.get("setup"), "-"))}</b>
  · CMDB before: {E(str(pf.get('cmdb_before', {}).get('cmdb_integration')))} {E(R.get("note", ""))}</p>
 <p>Local logs: {E(str(pf.get('local_logs')))} (user {E(str(pf.get('log_user')))}, grid {E(str(pf.get('log_grid')))}) ·
-SDP CMDB: {E(str(pf.get('sdp_cmdb')))} · Settings backup: {E(str(pf.get('backup')))}</p>
+{E(TOOL_NAMES.get(R.get("tool", "sdpod")))} CMDB: {E(str(pf.get('sdp_cmdb')))} · Settings backup: {E(str(pf.get('backup')))}</p>
 {''.join(f'<p style="color:#c0392b"><b>Blocker:</b> {E(b)}</p>' for b in R.get('blockers', []))}
 <table><tr><th>Case</th><th>Sheet</th><th>What</th><th>Result</th><th>Checks (1 setting · 2 app log · 3 local logs · 4 CI)</th></tr>
 {''.join(rows)}</table>"""
@@ -654,15 +672,17 @@ def write_plan_html(a, path):
     """Plan report: every case a full run would do, for the team. Nothing is run."""
     E = html.escape
     KIND = {"W": "Website", "F": "Website", "P": "Ping", "G": "Ping", "T": "Port", "H": "Port"}
-    ACT = {"suspend": "Suspend", "activate": "Activate", "delete": "Delete", "handdel": "Delete CI by hand in SDP",
+    T = TOOL_NAMES[a.tool]
+    TS = "SDP" if a.tool == "sdpod" else "ServiceNow"
+    ACT = {"suspend": "Suspend", "activate": "Activate", "delete": "Delete", "handdel": f"Delete CI by hand in {TS}",
            "bulk_suspend": "Bulk suspend", "bulk_activate": "Bulk activate", "bulk_delete": "Bulk delete"}
     OUT = {"kept": "CI kept as it is", "gone": "CI deleted", "exists": "CI present",
            "Operational": "CI state = Operational", "Non-Operational": "CI state = Non-Operational",
            "Decommissioned": "CI state = Decommissioned", "Maintenance": "CI state = Maintenance"}
     CHECKS = [("1", "Setting", "CMDB settings saved and read back (Site24x7 API)"),
               ("2", "App log", "Site24x7 CMDB app log: Success-{Add, Update, Delete}"),
-              ("3", "Local logs", "logs.localzoho.com: task started for this account, SDP reply, no CMDB errors"),
-              ("4", "CI in SDP", "SDP CMDB API: one CI, right state, every field matches the monitor")]
+              ("3", "Local logs", f"logs.localzoho.com: task started for this account, {TS} reply, no CMDB errors"),
+              ("4", f"CI in {TS}", f"{TS} CMDB API: one CI, right state, every field matches the monitor")]
 
     def mon(lab):
         return f"{KIND.get(lab[0], 'Monitor')} {lab}"
@@ -702,14 +722,14 @@ def write_plan_html(a, path):
     parts = []  # (key, name, minutes, colour, intro, [case dict])
     if a.setup == "readd":
         parts.append(("readd", "Re-add", 16, "#6f42c1", "CMDB is switched to No, then Yes. The full sync must start.",
-                      [dict(id="A01", sheet=["CMDB_01", "CMDB_02"], what="CMDB No &rarr; Yes on the saved SDP OD integration",
+                      [dict(id="A01", sheet=["CMDB_01", "CMDB_02"], what=f"CMDB No &rarr; Yes on the {E(T if a.tool == 'sdpod' else SNOW_NAME)} integration",
                             cfg="CMDB Yes, Suspension=None, Deletion=None", checks="123",
                             exp="Both saves accepted; full sync (CMDBAdditionTask) starts within 15 min")]))
     parts.append(("sync", "Sync", 25, "#0b62c4", f"{len(K.SYNC_LABELS)} new monitors are created. No setting is touched.",
                   [dict(id="N01", sheet=["CMDB_97", "CMDB_105", "CMDB_117", "CMDB_118", "CMDB_123", "CMDB_131", "CMDB_132", "CMDB_133", "CMDB_235"],
                         what=f"{len(K.SYNC_LABELS)} new website / ping / port monitors sync as CIs", cfg="", checks="1234",
                         exp="One CI per monitor; name, Monitor ID, host, IP, port, tags, groups, location correct")]))
-    parts.append(("existing", "Existing CIs", 5, "#1a7f37", "CIs that were already in SDP keep working.",
+    parts.append(("existing", "Existing CIs", 5, "#1a7f37", f"CIs that were already in {TS} keep working.",
                   [dict(id="X01", sheet=["CMDB_06", "CMDB_70", "CMDB_131", "CMDB_132", "CMDB_133"],
                         what="Up to 12 existing monitors: their CIs are still right", cfg="", checks="34",
                         exp="CI present, no duplicate, fields correct")]))
@@ -737,9 +757,13 @@ def write_plan_html(a, path):
                cfg=cfgtxt(r["cfg"]), checks="4", exp=outcome(r["final"]), raw=True) for r in K.ROUNDS if r.get("final")]
     parts.append(("final", "Final checks", 25, "#5f6b7a", "Resume cases need two more syncs, so they are checked at the end.", fi))
 
+    keep = {"readd": "readd", "sync": "sync", "existing": "existing", "edits": "edits", "follow": "follow",
+            "settings": "settings", "refuse": "refuse", "rounds": "rounds", "final": "final"}
+    parts = [p for p in parts if p[0] == "readd" or keep[p[0]] in PARTS_BY_TOOL[a.tool]]
     ids = sorted({x for p in parts for c in p[5] for x in c["sheet"]}, key=lambda x: int(x.split("_")[1]))
     n_cases = sum(len(p[5]) for p in parts)
-    n_mon = len(K.SYNC_LABELS) + len({l for r in K.ROUNDS for x in r.get("actions", []) + r.get("pre", {}).get("actions", []) for l in x[1]})
+    n_mon = len(K.SYNC_LABELS) + (len({l for r in K.ROUNDS for x in r.get("actions", []) + r.get("pre", {}).get("actions", []) for l in x[1]})
+                                   if "rounds" in PARTS_BY_TOOL[a.tool] else 0)
     mins = sum(p[2] for p in parts) + 1
     setup = "Re-add (CMDB No &rarr; Yes, then test)" if a.setup == "readd" else "Test existing integration (as saved)"
 
@@ -796,10 +820,10 @@ summary{cursor:pointer;padding:12px 16px;font-size:15px}details[open] summary{bo
 .idl{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}.foot{color:var(--mut);font-size:12px;margin-top:26px}"""
     doc = f"""<!doctype html><html><head><meta charset="utf-8"><title>CMDB plan - {E(a.account)}</title><style>{css}</style></head>
 <body><div class="wrap">
-<h1>CMDB Automation Plan &mdash; ServiceDesk Plus Cloud</h1>
+<h1>CMDB Automation Plan &mdash; {E(T)}</h1>
 <div class="meta"><div><span>Account</span>{E(a.account)}</div><div><span>Grid</span>{E(a.grid)}</div>
 <div><span>Integration</span>{setup}</div><div><span>Made</span>{E(time.strftime("%d %b %Y %H:%M"))}</div>
-<div><span>Test monitors</span>"CMDB AUTO {E(a.account)} ..."</div><div><span>Tool</span>SDP OD (ServiceNow, Halo next)</div></div>
+<div><span>Test monitors</span>"CMDB AUTO {E(a.account)} ..."</div><div><span>Tool</span>{E(T)}</div></div>
 <div class="banner">&#9776; PLAN &mdash; nothing was run or changed<small>This page lists every case a full run does, how each is checked and what result is expected.</small></div>
 <div class="tiles">{tiles}</div>
 <h2>Run order</h2><div class="bar">{bar}</div><div class="leg">{legend}</div>
@@ -814,7 +838,7 @@ summary{cursor:pointer;padding:12px 16px;font-size:15px}details[open] summary{bo
 
 def plan(a):
     print(__doc__)
-    print(f"Account {a.account} on {a.grid}. Parts: {', '.join(a.only or PARTS)}")
+    print(f"Tool {TOOL_NAMES[a.tool]}. Account {a.account} on {a.grid}. Parts: {', '.join(a.only or PARTS_BY_TOOL[a.tool])}")
     n_new = len(K.SYNC_LABELS) + len({lab for r in K.ROUNDS for x in r.get("actions", []) + r.get("pre", {}).get("actions", []) for lab in x[1]})
     print(f"About {n_new} test monitors would be created ('CMDB AUTO {a.account} ...').")
     print(f"Cases: existing 1, sync 1, edits {len(K.EDITS)}, follow {len(K.FOLLOW)}, settings {len(K.SETTINGS)}, "
@@ -823,7 +847,7 @@ def plan(a):
     if getattr(a, "plan_report", False):
         d = os.path.join(HERE, "accounts", a.account, "reports")
         os.makedirs(d, exist_ok=True)
-        out = os.path.join(d, f"cmdb_{time.strftime('%Y%m%d_%H%M')}_plan.html")
+        out = os.path.join(d, f"cmdb_{time.strftime('%Y%m%d_%H%M')}_{a.tool}_plan.html")
         write_plan_html(a, out)
         print("REPORT", out)
     print("\nNothing was changed. Add --run to really run.")
@@ -850,8 +874,9 @@ def check(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="CMDB automation (SDP OD)")
+    ap = argparse.ArgumentParser(description="CMDB automation (SDP OD, ServiceNow)")
     ap.add_argument("--account", required=True)
+    ap.add_argument("--tool", choices=["sdpod", "servicenow"], default="sdpod", help="which ITSM tool's CMDB to test")
     ap.add_argument("--grid", default="integrations-qa")
     ap.add_argument("--run", action="store_true", help="really run (default: plan only)")
     ap.add_argument("--only", type=lambda s: [x.strip() for x in s.split(",") if x.strip()], help="parts, e.g. settings,refuse")
@@ -870,7 +895,7 @@ def main():
         plan(a)
         return
     r = Run(a)
-    parts = a.only or PARTS
+    parts = a.only or PARTS_BY_TOOL[a.tool]
     log("preflight ...")
     ok = r.preflight()
     log("preflight", json.dumps(r.R["preflight"])[:600])

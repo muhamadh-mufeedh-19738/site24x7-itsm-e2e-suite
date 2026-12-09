@@ -134,6 +134,7 @@ pipeline {
     parameters {
         choice(name: 'ACCOUNT', choices: ['automation', 'tpt1', 'tpt'], description: 'Which Site24x7 account (its SDP OD details come from the Jenkins credentials S247_<ACCOUNT>_*).')
         choice(name: 'GRID', choices: ['integrations-qa', 'eum-dev', 's247integrations', 'pmclient'], description: 'Which grid. Nothing is deployed: the build already on the grid is tested.')
+        choice(name: 'TOOL', choices: ['ServiceDesk Plus Cloud (SDP OD)', 'ServiceNow'], description: 'Which ITSM tool CMDB to test. ServiceNow uses the job own integration QA CMDB ServiceNow (created by a Re-add full run, no tickets).')
         choice(name: 'INTEGRATION', choices: ['Test existing integration', 'Re-add integration (CMDB No then Yes)'], description: 'Test existing = the saved SDP OD integration as it is (CMDB must already be Yes). Re-add = switch CMDB to No, then Yes, then test (covers a new CMDB set-up).')
         choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - HTML report of all cases, runs nothing (1 min)', 'Full run - CHANGES the account (about 4.5 h)'], description: 'Dry run and Plan change nothing. Full run changes CMDB settings and creates CMDB AUTO test monitors.')
         string(name: 'TEST_NOTES', defaultValue: '', description: 'Why this run (shown on the build page)')
@@ -159,16 +160,18 @@ pipeline {
                     if (url == null) {
                         error("GRID '${params.GRID}' is not known. Known grids: ${GRIDS.keySet().join(', ')}.")
                     }
-                    if (params.INTEGRATION == null) {
+                    if (params.INTEGRATION == null || params.TOOL == null) {
                         error('The boxes are not loaded yet (happens once after the job is updated). Click "Build with Parameters" again.')
                     }
                     env.CMDB_FLAG = params.MODE.startsWith('Dry') ? '--check' : (params.MODE.startsWith('Full') ? '--run' : '')
                     env.CMDB_SETUP = params.INTEGRATION.startsWith('Re-add') ? 'readd' : 'existing'
+                    env.CMDB_TOOL = params.TOOL.startsWith('ServiceNow') ? 'servicenow' : 'sdpod'
                     String m = params.MODE.startsWith('Dry') ? 'dry run' : (params.MODE.startsWith('Full') ? 'FULL' : 'plan')
                     echo "CMDB TEST (${m}) on ${params.GRID} (${url}), account ${params.ACCOUNT}"
+                    echo "  tool        : ${params.TOOL}"
                     echo "  integration : ${params.INTEGRATION}"
                     echo "  notes : ${params.TEST_NOTES ?: '-'}"
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${m} | ${env.CMDB_SETUP}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${env.CMDB_TOOL} | ${m} | ${env.CMDB_SETUP}"
                 }
             }
         }
@@ -207,7 +210,7 @@ pipeline {
 
                     // 2) Plan: no login, no secrets needed. Writes the plan as an HTML report.
                     if (env.CMDB_FLAG == '') {
-                        sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --setup "$CMDB_SETUP" < /dev/null'
+                        sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$CMDB_TOOL" --setup "$CMDB_SETUP" < /dev/null'
                         sh 'set +x; python3 "$WORKSPACE/suite_tools.py" cmdbreport "$WORKSPACE"'
                         publishHTML(target: [
                             allowMissing         : false,
@@ -257,8 +260,8 @@ pipeline {
                                     echo "--- Site24x7 login (read-only) ---"
                                     python3 itsm.py --grid "$GRID" --account "$ACCOUNT" --login-only < /dev/null || exit 2
 
-                                    echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --setup $CMDB_SETUP $CMDB_FLAG ---"
-                                    python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null
+                                    echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --tool $CMDB_TOOL --setup $CMDB_SETUP $CMDB_FLAG ---"
+                                    python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$CMDB_TOOL" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null
                                 ''')
                             }
                         }
