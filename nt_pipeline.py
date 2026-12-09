@@ -1377,6 +1377,10 @@ def verify_state(ctx, track, tpl, mon, state, since, cases, how="", expect_templ
             tool = ctx.tool(it)
             if state == "up":
                 tk_rows = wait_tickets(ctx, it, marker, since - timedelta(minutes=30), want=1, timeout=120)
+                if key != "snow" and len(tk_rows) > 1:
+                    # 9 Dec (#12): a duplicate TROUBLE alert made two requests
+                    # (30376, 30377); the UP closes the latest one, so check that one
+                    tk_rows = sorted(tk_rows, key=lambda x: int(x.get("id")) if str(x.get("id") or "").isdigit() else 0)
             else:
                 tk_rows = wait_tickets(ctx, it, marker, since, fresh=True)
             if not tk_rows:
@@ -1475,9 +1479,16 @@ def verify_state(ctx, track, tpl, mon, state, since, cases, how="", expect_templ
                     r.put(cid, key, "DEFECT" if pl else "PASS", f"UP note plain text: {pl or 'yes'}", tref)
             for cid in cs.get("alertlog", []):
                 mine, failed = alert_check(ctx, it, rows_now(), state)
+                # 9 Dec (#12): the alert log row can come later than 80 s;
+                # read the log again every 20 s for up to 3 more minutes
+                deadline_al = time.time() + 180
+                while not mine and time.time() < deadline_al:
+                    time.sleep(20)
+                    rows_cache["rows"] = alert_rows(ctx, mon, since)
+                    mine, failed = alert_check(ctx, it, rows_cache["rows"], state)
                 r.put(cid, key, "DEFECT" if failed else "PASS" if mine else "INCONCLUSIVE",
                       f"alert log rows {len(mine)}; failed: {[f['message'][:80] for f in failed] or 'none'}"
-                      + ("" if mine else " (no alert log row within 80 s)"), tref)
+                      + ("" if mine else " (no alert log row after waiting about 4 minutes)"), tref)
         except Exception as e:  # noqa: BLE001
             log(traceback.format_exc())
             for lst in cs.values():
