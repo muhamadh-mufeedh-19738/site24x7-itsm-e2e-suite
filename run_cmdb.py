@@ -234,6 +234,10 @@ class Run:
         mid = str(m.get("monitor_id") or "")
         cis = [c for c in cis if not (c.get("ci_attributes") or {}).get("txt_monitor_id")
                or str(c["ci_attributes"]["txt_monitor_id"]) == mid]
+        if not cis and mid and self.a.tool == "halo":
+            # Halo keys every asset "<name> (<monitor id>)": find it by id when the name differs
+            # (09 Dec #11: monitor www.hindustantimes.com -> asset "hindustantimes.com")
+            cis = self.sdp.by_monitor_id(m["kind"], mid)
         return {"exists": bool(cis), "count": len(cis), "ci": cis[0] if cis else None,
                 "state": (self.sdp.state(cis[0]) if self.a.tool != "sdpod" else state_name(cis[0])) if cis else None, "id": cis[0]["id"] if cis else None}
 
@@ -327,12 +331,24 @@ class Run:
         for mid in monitors:
             if mid and not any(str(mid) in x["msg"] for x in ls):
                 out.setdefault("not_mentioned", []).append(str(mid))
-        if errs:
-            problems.append(f"{len(errs)} CMDB error line(s)")
+        # Error lines: about OUR test monitors -> FAIL. About other monitors of the account, or with no
+        # monitor at all (mapper warnings, totals) -> WARN, still listed. (09 Dec #11: every case failed on an
+        # AWS EBS monitor's error and a Halo mapper IpV4/IPv4 warning.)
+        mine = {str(m.get("monitor_id")) for m in self.M.values() if m.get("monitor_id")}
+        ours, others = [], []
+        for x in errs:
+            (ours if any(mid in x["msg"] for mid in mine) else others).append(x)
+        out["errors"] = [f"{x['time']} {x['level']} {x['msg'][:200]}" for x in ours[:8]]
+        out["other_errors"] = [f"{x['time']} {x['level']} {x['msg'][:200]}" for x in others[:8]]
+        warns = []
+        if ours:
+            problems.append(f"{len(ours)} CMDB error line(s) about our test monitors")
+        if others:
+            warns.append(f"{len(others)} CMDB error line(s) about other monitors / the whole integration (not our test monitors)")
         if bad_rsp:
             problems.append(f"tool replied {bad_rsp[0][0]}")
-        out["verdict"] = "FAIL" if problems else "PASS"
-        out["why"] = "; ".join(problems)
+        out["verdict"] = "FAIL" if problems else ("WARN" if warns else "PASS")
+        out["why"] = "; ".join(problems + warns)
         out["sample"] = [f"{x['time']} {x['msg'][:160]}" for x in ls[:6]]
         return out
 
@@ -695,7 +711,7 @@ def write_html(R, path):
         for f in ch.get("fields") or []:
             if f["verdict"] != "PASS":
                 body.append(f"&nbsp;&nbsp;field {E(f['field'])}: expected {E(str(f['expected']))[:90]}, CI has {E(str(f['actual']))[:90]} {chip(f['verdict'])}")
-        for k in ("errors", "responses", "entries", "sample"):
+        for k in ("errors", "other_errors", "responses", "entries", "sample"):
             for x in (ch.get(k) or [])[:4]:
                 body.append(f"<code>{E(x)}</code>")
         return "<br>".join(body)

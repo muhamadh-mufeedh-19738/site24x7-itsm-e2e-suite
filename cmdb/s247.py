@@ -214,8 +214,24 @@ class S247:
             # only a profile whose name starts with "Default" (e.g. never the 3 ms "Response Time" one)
             if t in ("URL", "PING", "PORT") and nm.startswith("default") and t not in th:
                 th[t] = r.get("profile_id")
+        if "PORT" not in th:  # port monitors need a threshold profile (portmonitor.xml:174, mandatory)
+            th["PORT"] = self.port_threshold()
         out["thresholds"] = th
         return out
+
+    PORT_TP = "CMDB AUTO PORT"
+
+    def port_threshold(self):
+        """Our own PORT threshold profile, used only by the CMDB AUTO port monitors.
+        09 Dec: automation has no PORT profile at all, so port monitors were refused ("Parameter missing").
+        Reused by name; existing profiles are never changed."""
+        c, b = self.call("GET", "/threshold_profiles")
+        for r in (b.get("data") or []) if c == 200 else []:
+            if r.get("profile_name") == self.PORT_TP:
+                return r.get("profile_id")
+        c, b = self.call("POST", "/threshold_profiles",
+                         {"profile_name": self.PORT_TP, "type": "PORT", "profile_type": 1, "down_location_threshold": 1})
+        return (b.get("data") or {}).get("profile_id") if c in (200, 201) else None
 
     def create(self, kind, name, host, base):
         b = {"display_name": name, "type": kind, "check_frequency": "15", "timeout": 10,

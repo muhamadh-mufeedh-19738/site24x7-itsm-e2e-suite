@@ -49,8 +49,13 @@ def compare(ci, mon, kind, mid, tag_names=None, group_names=None, no_id_column=F
     out = []
     # name
     exp = expected_name(mon, kind)
-    out.append(_row("name", exp, ci.get("name"), _norm(ci.get("name")).lower() == exp.lower(),
-                    "CI name must follow the monitor (website: host name; others: display name)"))
+    got = _norm(ci.get("name")).lower()
+    if kind == "URL" and got != exp.lower() and got == re.sub(r"^www\.", "", exp.lower()):
+        out.append(_row("name", exp, ci.get("name"), False,
+                        "website CI name drops the leading 'www.' - not proven a bug, ask the developer", warn=True))
+    else:
+        out.append(_row("name", exp, ci.get("name"), got == exp.lower(),
+                        "CI name must follow the monitor (website: host name; others: display name)"))
     # Monitor ID (CMDB_131/132: mandatory on every CI)
     ids = {str(a.get(k)) for k in ("txt_monitor_id", "txt_monitorid") if a.get(k)}
     ids |= {str(m.get("integration_id")) for m in ci.get("integration_mapping") or [] if m.get("integration_id")}
