@@ -65,6 +65,17 @@ def main():
     # ---- verdict
     bad = [r for r in rows if r["status"] in ("DEFECT", "BLOCKED")]
     chk = [r for r in rows if r["status"] in ("INCONCLUSIVE", "KNOWN")]
+    # 9 Dec: be honest. Behaviour QA accepted as "not a bug", behaviour not
+    # decided yet, and results corrected by hand after the run are listed
+    # in their own sections and change the banner.
+    def seen(r):
+        return " | ".join(d.split("] ", 1)[-1] for d in r["details"])
+    reviewed = [r for r in rows if "checked by QA, not a bug" in seen(r)]
+    open_rows = [r for r in rows if r["id"] == "NT_CODE_007" and "OLDER template applied" in seen(r)]
+    open_notes = list(meta.get("open_notes") or [])
+    corrected = [r for r in rows if "test corrected" in seen(r) or "re-checked 9 Dec" in seen(r)]
+    not_tested = [LABEL[k] for k in ("sdp", "snow", "snowev", "halo", "fs") if k not in integs]
+    n_open = len({r["id"] for r in open_rows}) + len(open_notes)
     if not meta.get("finished"):
         verdict, vc = "RUN IN PROGRESS - first-level view, more cases still running", "warn"
     elif meta.get("stopped"):
@@ -75,6 +86,9 @@ def main():
         verdict, vc = "OK - only known defects / checks", "warn"
     elif meta.get("uncovered"):
         verdict, vc = "OK - all tested cases pass, but a NEW integration with Notification Template needs adding (see below)", "warn"
+    elif n_open:
+        verdict, vc = (f"NO FAILURES in the main template features - {len({r['id'] for r in reviewed})} behaviour(s) "
+                       f"reviewed by QA as not a bug, {n_open} item(s) still open (see below)"), "warn"
     else:
         verdict, vc = "ALL PASS", "good"
     total = len(rows)
@@ -132,6 +146,28 @@ def main():
         return "".join(out)
     new_rows = issue_rows(lambda s: s in ("DEFECT", "BLOCKED", "INCONCLUSIVE"))
     known_rows = issue_rows(lambda s: s == "KNOWN")
+
+    def plain_rows(sel_rows, pick):
+        grp = {}
+        for r in sel_rows:
+            g = grp.setdefault(r["id"], {"integs": [], "seen": pick(r)})
+            g["integs"].append(LABEL.get(r["integ"], r["integ"]))
+        out = []
+        for cid, g in sorted(grp.items()):
+            who = "all ticked integrations" if len(g["integs"]) == len(integs) > 1 else ", ".join(g["integs"])
+            out.append(f"<tr><td><b>{e(cid)}</b><div class='s'>{e(who)}</div></td>"
+                       f"<td>{e(cases.get(cid, ('', '', (), ''))[3])}</td><td>{e(g['seen'][:300])}</td></tr>")
+        return "".join(out)
+
+    def last_with(r, word):
+        for d in reversed(r["details"]):
+            if word in d:
+                return d.split("] ", 1)[-1]
+        return r["details"][-1].split("] ", 1)[-1]
+    reviewed_rows = plain_rows(reviewed, lambda r: last_with(r, "checked by QA, not a bug"))
+    open_html = plain_rows(open_rows, lambda r: last_with(r, "OLDER") + " - not decided yet: is the older template the right one?")
+    open_html += "".join(f"<tr><td><b>Run note</b></td><td></td><td>{e(n)}</td></tr>" for n in open_notes)
+    corrected_rows = plain_rows(corrected, lambda r: last_with(r, "9 Dec"))
 
     # ---- every case, folded per integration
     by = {(r["id"], r["integ"]): r for r in rows}
@@ -193,6 +229,17 @@ td.id{{white-space:nowrap;font-weight:600}}
 <h2>Known defects, seen again</h2>
 <div class="wrap"><table><tr><th>Result</th><th>Case</th><th>What is checked</th><th>What was seen</th></tr>
 {known_rows or "<tr><td colspan=4>None.</td></tr>"}</table></div>
+<h2>Open - not decided yet</h2>
+<div class="wrap"><table><tr><th>Case</th><th>What is checked</th><th>What was seen</th></tr>
+{open_html or "<tr><td colspan=3>None.</td></tr>"}</table></div>
+<h2>Seen, reviewed by QA as not a bug</h2>
+<div class="s">These behaviours still happen. They show Pass because QA reviewed them and accepted them; they were not proven against the product rules.</div>
+<div class="wrap"><table><tr><th>Case</th><th>What is checked</th><th>What was seen</th></tr>
+{reviewed_rows or "<tr><td colspan=3>None.</td></tr>"}</table></div>
+<h2>Corrected after the run</h2>
+<div class="wrap"><table><tr><th>Case</th><th>What is checked</th><th>Why and evidence</th></tr>
+{corrected_rows or "<tr><td colspan=3>None.</td></tr>"}</table></div>
+{('<h2>Not tested in this run</h2><div>' + e(', '.join(not_tested)) + '</div>') if not_tested else ''}
 <h2>Every case</h2>
 {''.join(folds)}
 <details><summary class="s">Run log</summary><ul class="s">{events}</ul></details>
