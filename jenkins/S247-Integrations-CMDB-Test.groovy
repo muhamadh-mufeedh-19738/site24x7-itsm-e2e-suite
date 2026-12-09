@@ -4,8 +4,12 @@
 //   Dry run = read-only checks: Site24x7 login, local logs, SDP CMDB access,
 //             current CMDB settings. Nothing is changed on any account.
 //   Plan    = only lists the cases a full run would do. Nothing is changed.
-// A full run (changes settings + creates test monitors) is NOT offered here
-// yet: it is added only after the dry run is green and the user agrees.
+//   Full    = the real test: changes CMDB settings, creates "CMDB AUTO" test
+//             monitors. Settings are left as the test ends (backup written).
+// INTEGRATION:
+//   Test existing = use the saved SDP OD integration as it is (CMDB must be Yes).
+//   Re-add        = switch CMDB to No, then to Yes (new set-up), then test.
+//                   Switching to No does not delete CIs (web_mon code).
 // Same accounts, grids and Jenkins credentials as the other S247 jobs.
 // Extra credential: S247_ZLOGS_SESSION (local-logs session, uploaded by
 // jenkins_secrets.py from .zlogs_session.env). Without it logs = BLOCKED.
@@ -110,9 +114,18 @@ def cmdbreport(ws):
         shutil.copyfile(j, os.path.join(out, "cmdb_report.json"))
     print("CMDB report: " + h)
 
+def verdicts(ws):
+    import json
+    with open(os.path.join(ws, "suite-report", "cmdb_report.json")) as f:
+        R = json.load(f)
+    v = [c.get("verdict") for c in R.get("cases", [])]
+    print("PASS " + str(v.count("PASS")) + "  FAIL " + str(v.count("FAIL")) + "  BLOCKED " + str(v.count("BLOCKED"))
+          + "  blockers " + str(len(R.get("blockers", []))))
+    sys.exit(1 if ("FAIL" in v or "BLOCKED" in v or R.get("blockers")) else 0)
+
 cmd, args = sys.argv[1], sys.argv[2:]
 {"extract": extract, "place": place, "logs": logs, "start": start,
- "cleanup": cleanup, "cmdbreport": cmdbreport}[cmd](*args)
+ "cleanup": cleanup, "cmdbreport": cmdbreport, "verdicts": verdicts}[cmd](*args)
 '''
 
 pipeline {
@@ -121,7 +134,8 @@ pipeline {
     parameters {
         choice(name: 'ACCOUNT', choices: ['automation', 'tpt1', 'tpt'], description: 'Which Site24x7 account (its SDP OD details come from the Jenkins credentials S247_<ACCOUNT>_*).')
         choice(name: 'GRID', choices: ['integrations-qa', 'eum-dev', 's247integrations', 'pmclient'], description: 'Which grid. Nothing is deployed: the build already on the grid is tested.')
-        choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - list the cases only (1 min)'], description: 'Neither mode changes anything on the account, the SDP portal or the CIs.')
+        choice(name: 'INTEGRATION', choices: ['Test existing integration', 'Re-add integration (CMDB No then Yes)'], description: 'Test existing = the saved SDP OD integration as it is (CMDB must already be Yes). Re-add = switch CMDB to No, then Yes, then test (covers a new CMDB set-up).')
+        choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - list the cases only (1 min)', 'Full run - CHANGES the account (about 4.5 h)'], description: 'Dry run and Plan change nothing. Full run changes CMDB settings and creates CMDB AUTO test monitors.')
         string(name: 'TEST_NOTES', defaultValue: '', description: 'Why this run (shown on the build page)')
     }
 
@@ -131,7 +145,7 @@ pipeline {
     }
 
     options {
-        timeout(time: 1, unit: 'HOURS')
+        timeout(time: 7, unit: 'HOURS')
     }
 
     stages {
@@ -145,11 +159,16 @@ pipeline {
                     if (url == null) {
                         error("GRID '${params.GRID}' is not known. Known grids: ${GRIDS.keySet().join(', ')}.")
                     }
-                    env.CMDB_FLAG = params.MODE.startsWith('Dry') ? '--check' : ''
-                    String m = params.MODE.startsWith('Dry') ? 'dry run' : 'plan'
+                    if (params.INTEGRATION == null) {
+                        error('The boxes are not loaded yet (happens once after the job is updated). Click "Build with Parameters" again.')
+                    }
+                    env.CMDB_FLAG = params.MODE.startsWith('Dry') ? '--check' : (params.MODE.startsWith('Full') ? '--run' : '')
+                    env.CMDB_SETUP = params.INTEGRATION.startsWith('Re-add') ? 'readd' : 'existing'
+                    String m = params.MODE.startsWith('Dry') ? 'dry run' : (params.MODE.startsWith('Full') ? 'FULL' : 'plan')
                     echo "CMDB TEST (${m}) on ${params.GRID} (${url}), account ${params.ACCOUNT}"
+                    echo "  integration : ${params.INTEGRATION}"
                     echo "  notes : ${params.TEST_NOTES ?: '-'}"
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${m}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${m} | ${env.CMDB_SETUP}"
                 }
             }
         }
@@ -188,12 +207,12 @@ pipeline {
 
                     // 2) Plan: no login, no secrets needed
                     if (env.CMDB_FLAG == '') {
-                        sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" < /dev/null'
+                        sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --setup "$CMDB_SETUP" < /dev/null'
                         echo 'PLAN ONLY: nothing was changed.'
                         return
                     }
 
-                    // 3) Dry run: account secrets + local-logs session, login, read-only checks
+                    // 3) Dry run / Full run: account secrets + local-logs session, login, read-only checks
                     String A = params.ACCOUNT.toUpperCase()
                     def creds = [
                         file(credentialsId: "S247_${A}_ACCOUNT_ENV", variable: 'ACC_ENV'),
@@ -227,8 +246,8 @@ pipeline {
                                     echo "--- Site24x7 login (read-only) ---"
                                     python3 itsm.py --grid "$GRID" --account "$ACCOUNT" --login-only < /dev/null || exit 2
 
-                                    echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --check ---"
-                                    python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --check < /dev/null
+                                    echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --setup $CMDB_SETUP $CMDB_FLAG ---"
+                                    python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null
                                 ''')
                             }
                         }
@@ -238,7 +257,7 @@ pipeline {
                     } finally {
                         sh 'set +x; python3 "$WORKSPACE/suite_tools.py" cleanup "$WORKSPACE/suite" || echo "WARNING: could not clean secrets"; python3 -c "import os; p=os.path.join(os.environ[\'WORKSPACE\'], \'.zl_tmp\'); os.path.isfile(p) and os.remove(p)"'
                     }
-                    echo "Dry run finished with exit code ${rc}  (0 = all checks OK, 2 = blocked)"
+                    echo "CMDB run finished with exit code ${rc}  (0 = OK, 2 = blocked)"
 
                     // 4) Publish THIS run's report
                     int found = sh(returnStatus: true, script: 'set +x; python3 "$WORKSPACE/suite_tools.py" cmdbreport "$WORKSPACE"')
@@ -254,10 +273,19 @@ pipeline {
                         archiveArtifacts artifacts: 'suite-report/**', allowEmptyArchive: false
                         if (params.TEST_NOTES) { currentBuild.description = params.TEST_NOTES }
                     }
-                    if (rc == 0 && found == 0) {
-                        echo "DRY RUN OK for '${params.ACCOUNT}'. Open 'CMDB Report' on the left. Nothing was changed."
-                    } else if (found != 0) {
+                    if (found != 0) {
                         error("NO CMDB REPORT (exit code ${rc}). Read the output above for the reason.")
+                    }
+                    if (env.CMDB_FLAG == '--run') {
+                        // Full run: the verdicts are in the report
+                        int bad = sh(returnStatus: true, script: 'set +x; python3 "$WORKSPACE/suite_tools.py" verdicts "$WORKSPACE"')
+                        if (rc == 0 && bad == 0) {
+                            echo "FULL RUN: ALL PASS for '${params.ACCOUNT}'. Open 'CMDB Report'."
+                        } else {
+                            unstable("FULL RUN: FAIL / BLOCKED cases for '${params.ACCOUNT}'. Open 'CMDB Report'.")
+                        }
+                    } else if (rc == 0) {
+                        echo "DRY RUN OK for '${params.ACCOUNT}'. Open 'CMDB Report' on the left. Nothing was changed."
                     } else {
                         unstable("DRY RUN BLOCKED for '${params.ACCOUNT}'. Open 'CMDB Report': the blockers are listed at the top. Nothing was changed.")
                     }

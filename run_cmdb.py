@@ -6,6 +6,8 @@ run_cmdb.py - CMDB automation for ServiceDesk Plus Cloud (SDP OD), with local-lo
     python3 run_cmdb.py --account automation --grid integrations-qa --run      # really run
     python3 run_cmdb.py ... --run --only settings,refuse                        # a part only
     python3 run_cmdb.py ... --run --cleanup                                     # also delete the run's test monitors at the end
+    python3 run_cmdb.py ... --setup existing   (default) test the SDP OD integration as it is; CMDB must already be Yes
+    python3 run_cmdb.py ... --setup readd      switch CMDB to No, then back to Yes (new CMDB set-up), then test
 
 Parts (in order): preflight, existing, sync, edits, follow, settings, refuse, rounds, final
 Every case gets up to four checks:
@@ -51,6 +53,7 @@ PORT = ["centos.org", "rockylinux.org", "almalinux.org", "alpinelinux.org", "gen
         "sourceforge.net", "codeberg.org", "launchpad.net", "kde.org"]
 SPARE = {"PING": ["208.67.222.123", "208.67.220.123"], "PORT": ["gitea.com", "freedesktop.org"]}
 WAIT_1067, WAIT_1066, INGEST = 8 * 60, 25 * 60, 150
+WAIT_1068 = 15 * 60  # CMDBAdditionTask is scheduled 1 min after the save (CMDBUtil.java:2103)
 
 
 def now():
@@ -121,6 +124,44 @@ class Run:
         self.R["preflight"] = P
         self.save()
         return not self.R["blockers"]
+
+    # ------------------------------------------------------------ set-up choice (Jenkins: INTEGRATION)
+    def setup_check(self):
+        """existing: CMDB must already be Yes, nothing is switched. readd: CMDB will go No -> Yes."""
+        cmdb_on = self.R["preflight"].get("cmdb_before", {}).get("cmdb_integration") is True
+        self.R["setup"] = self.a.setup
+        if self.a.setup == "existing" and not cmdb_on:
+            self.R["blockers"].append("Test existing integration was chosen, but CMDB is not Yes on the SDP OD integration. "
+                                      "Choose 'Re-add' in Jenkins, or switch CMDB on and run again.")
+            return False
+        return True
+
+    def part_readd(self):
+        """Re-add: CMDB No -> Yes on the saved integration, then the full sync (CMDBAdditionTask) must run.
+        Switching CMDB to No does not delete CIs: the delete task is scheduled only on monitor
+        suspend / delete (MonitorSuspendDAO.java:1053, MonitorDeletionDAO.java:713, BulkAction.java:1364)."""
+        t0 = time.time()
+        det = dict(self.s.sdpod()["details"])
+        det["cmdb_integration"] = False
+        code_off, msg_off = self.s.put_details(det)
+        off = self.s.stored().get("cmdb_integration")
+        log("re-add: CMDB -> No", code_off, msg_off, "stored:", off)
+        time.sleep(30)
+        t1 = time.time()
+        on = self.s.set_cmdb(K.NONE)
+        log("re-add: CMDB -> Yes", on["http"], on["message"], "stored:", on["stored"].get("cmdb_integration"))
+        setting = {"verdict": "PASS" if (code_off == 200 and off is not True and on["http"] == 200
+                                          and on["stored"].get("cmdb_integration") is True) else "FAIL",
+                   "off": {"http": code_off, "message": msg_off, "stored": off},
+                   "on": {"http": on["http"], "message": on["message"], "stored": on["stored"]}}
+        w = self.wait_task("CMDBAdditionTask", t1, WAIT_1068)
+        self.synced_once = bool(w.get("seen"))
+        logs = self.log_check(t1, "CMDBAdditionTask")
+        if w.get("seen") is False:
+            logs = {"verdict": "FAIL", "why": f"CMDBAdditionTask did not start within {WAIT_1068 // 60} min of CMDB No -> Yes "
+                                              "(API save; check whether the UI toggle schedules it)", "lines": logs.get("lines")}
+        self.add_case({"id": "A01", "sheet": ["CMDB_01", "CMDB_02"], "title": "Re-add: CMDB No -> Yes saves and starts the full sync",
+                       "setting": setting, "wait": w, "logs": logs, "applog": self.applog(t0)})
 
     # ------------------------------------------------------------ helpers
     def kind(self, lab):
@@ -599,6 +640,8 @@ code{{font-size:12px;background:#f1f4f6;padding:1px 4px;word-break:break-all}}</
 <h1>CMDB automation — {E(R['account'])} on {E(R['grid'])}</h1>
 <p>Started {E(R['started'])} · <b style="color:#1d7a46">PASS {tot['PASS']}</b> · <b style="color:#c0392b">FAIL {tot['FAIL']}</b>
  · <b style="color:#9a6200">BLOCKED {tot['BLOCKED']}</b></p>
+<p>Integration: <b>{E({"readd": "Re-add (CMDB No -> Yes, then test)", "existing": "Test existing (as saved)"}.get(R.get("setup"), "-"))}</b>
+ · CMDB before: {E(str(pf.get('cmdb_before', {}).get('cmdb_integration')))} {E(R.get("note", ""))}</p>
 <p>Local logs: {E(str(pf.get('local_logs')))} (user {E(str(pf.get('log_user')))}, grid {E(str(pf.get('log_grid')))}) ·
 SDP CMDB: {E(str(pf.get('sdp_cmdb')))} · Settings backup: {E(str(pf.get('backup')))}</p>
 {''.join(f'<p style="color:#c0392b"><b>Blocker:</b> {E(b)}</p>' for b in R.get('blockers', []))}
@@ -624,6 +667,9 @@ def check(a):
     r = Run(a)
     log("dry run (read-only) ...")
     ok = r.preflight()
+    ok = r.setup_check() and ok
+    if a.setup == "readd":
+        r.R["note"] = "A full run would switch CMDB to No, then to Yes (re-add), then test."
     r.R["mode"] = "dry run (read-only)"
     r.R["finished"] = time.strftime("%d %b %Y %H:%M:%S")
     r.save()
@@ -643,6 +689,8 @@ def main():
     ap.add_argument("--only", type=lambda s: [x.strip() for x in s.split(",") if x.strip()], help="parts, e.g. settings,refuse")
     ap.add_argument("--rounds", type=lambda s: s.split(","), help="only these round ids, e.g. R01,R02")
     ap.add_argument("--cleanup", action="store_true", help="delete this run's test monitors at the end")
+    ap.add_argument("--setup", choices=["existing", "readd"], default="existing",
+                    help="existing = test the integration as saved (CMDB must be Yes); readd = CMDB No -> Yes first")
     ap.add_argument("--check", action="store_true",
                     help="dry run: read-only checks (login, local logs, SDP CMDB access, settings); changes nothing")
     a = ap.parse_args()
@@ -657,12 +705,25 @@ def main():
     log("preflight ...")
     ok = r.preflight()
     log("preflight", json.dumps(r.R["preflight"])[:600])
+    if not r.setup_check():
+        log("BLOCKED -", r.R["blockers"][-1])
+        r.save()
+        print("REPORT", r.out.replace(".json", ".html"))
+        sys.exit(2)
     if not ok and not set(parts) <= {"preflight", "settings", "refuse"}:
         log("BLOCKED - see blockers; settings/refuse parts can still run with --only settings,refuse")
         r.save()
         print("REPORT", r.out.replace(".json", ".html"))
         return
-    r.s.set_cmdb(K.NONE)  # CMDB on, None/None: the starting point for every part
+    if a.setup == "readd":
+        log("=== part readd (CMDB No -> Yes)")
+        try:
+            r.part_readd()  # leaves CMDB on, None/None
+        except Exception as ex:
+            r.R["blockers"].append(f"part readd stopped: {repr(ex)[:200]}")
+            r.save()
+            log("part readd ERROR", repr(ex)[:300])
+    # existing: CMDB settings are left exactly as saved; parts that need other settings set them themselves
     for p in parts:
         if p == "preflight":
             continue
