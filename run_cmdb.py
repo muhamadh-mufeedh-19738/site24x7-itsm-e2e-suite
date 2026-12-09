@@ -653,72 +653,163 @@ SDP CMDB: {E(str(pf.get('sdp_cmdb')))} · Settings backup: {E(str(pf.get('backup
 def write_plan_html(a, path):
     """Plan report: every case a full run would do, for the team. Nothing is run."""
     E = html.escape
-    acts = {"suspend": "suspend", "activate": "activate", "delete": "delete", "handdelete": "delete the CI by hand in SDP"}
-    C_ALL = "1 Setting · 2 App log · 3 Local logs · 4 CI"
-    parts = []  # (part, minutes, what, [(id, sheet, title, settings, checks, expected)])
+    KIND = {"W": "Website", "F": "Website", "P": "Ping", "G": "Ping", "T": "Port", "H": "Port"}
+    ACT = {"suspend": "Suspend", "activate": "Activate", "delete": "Delete", "handdel": "Delete CI by hand in SDP",
+           "bulk_suspend": "Bulk suspend", "bulk_activate": "Bulk activate", "bulk_delete": "Bulk delete"}
+    OUT = {"kept": "CI kept as it is", "gone": "CI deleted", "exists": "CI present",
+           "Operational": "CI state = Operational", "Non-Operational": "CI state = Non-Operational",
+           "Decommissioned": "CI state = Decommissioned", "Maintenance": "CI state = Maintenance"}
+    CHECKS = [("1", "Setting", "CMDB settings saved and read back (Site24x7 API)"),
+              ("2", "App log", "Site24x7 CMDB app log: Success-{Add, Update, Delete}"),
+              ("3", "Local logs", "logs.localzoho.com: task started for this account, SDP reply, no CMDB errors"),
+              ("4", "CI in SDP", "SDP CMDB API: one CI, right state, every field matches the monitor")]
+
+    def mon(lab):
+        return f"{KIND.get(lab[0], 'Monitor')} {lab}"
+
+    def cfgtxt(c):
+        """Readable CMDB settings, also for raw API bodies."""
+        if "raw" not in c:
+            return K.cfg_text(c)
+        r, out = c["raw"], []
+        for key, word in (("action_on_suspension", "Suspension"), ("action_on_deletion", "Deletion")):
+            if key in r:
+                v = r[key]
+                out.append(f"{word}={K.NAMES.get(v, f'{v} (not an option)')}")
+        for key, word in (("ci_fields_on_suspension", "suspension state"), ("ci_fields_on_deletion", "deletion state")):
+            if key in r:
+                vals = [f.get("value") for f in r[key] or []]
+                out.append(f"{word}: {', '.join(map(str, vals)) if vals else 'empty'}")
+        if "associate_ci_id" in r:
+            out.append("Associate CIs=" + ("Yes" if r["associate_ci_id"] else "No"))
+        if "cmdb_integration" in r:
+            out.append("CMDB=" + ("Yes" if r["cmdb_integration"] else "No"))
+        return (", ".join(out) + " (sent by API)") if out else "Suspension / Deletion not sent (API)"
+
+    def pills(nums):
+        return "<span class='cks'>" + "".join(
+            f'<span class="ck{" on" if n in nums else ""}" title="{n} {E(t)}">{n}</span>' for n, t, _ in CHECKS) + "</span>"
+
+    def sheet(ids):
+        return "".join(f'<span class="sid">{E(x)}</span>' for x in ids)
+
+    def setting(txt):
+        return f'<span class="cfg">{E(txt)}</span>' if txt else '<span class="muted">as saved</span>'
+
+    def outcome(d):
+        return "<br>".join(f"{E(mon(k))}: <b>{E(OUT.get(str(v), str(v)))}</b>" for k, v in (d or {}).items())
+
+    parts = []  # (key, name, minutes, colour, intro, [case dict])
     if a.setup == "readd":
-        parts.append(("Re-add", 16, "CMDB switched to No, then Yes; the full sync must start",
-                      [("A01", ["CMDB_01", "CMDB_02"], "Re-add: CMDB No -> Yes saves and starts the full sync (CMDBAdditionTask)",
-                        "CMDB Yes, None / None", "1 Setting · 2 App log · 3 Local logs", "Both saves OK; CMDBAdditionTask starts within 15 min")]))
-    parts.append(("Sync", 25, f"{len(K.SYNC_LABELS)} new website / ping / port monitors, no setting touched",
-                  [("N01", ["CMDB_97", "CMDB_105", "CMDB_117", "CMDB_118", "CMDB_123", "CMDB_131", "CMDB_132", "CMDB_133", "CMDB_235"],
-                    f"{len(K.SYNC_LABELS)} new monitors sync as CIs with correct fields", "as saved", C_ALL,
-                    "One CI per monitor; name, Monitor ID, host, IP, port, tags, groups, location correct")]))
-    parts.append(("Existing", 5, "CIs that were already there keep working",
-                  [("X01", ["CMDB_06", "CMDB_70", "CMDB_131", "CMDB_132", "CMDB_133"], "Existing monitors already synced: CI present, fields correct",
-                    "as saved", "3 Local logs · 4 CI", "Up to 12 existing monitors: CI present, no duplicates, fields correct")]))
-    parts.append(("Edits", 15, "A monitor change must update the same CI",
-                  [(e["id"], e["sheet"], e["title"], "as saved", C_ALL, "Same CI updated, no new CI") for e in K.EDITS]))
-    parts.append(("Follow-up edits", 20, "More changes on the same monitors (Deletion = Delete)",
-                  [(e["id"], e["sheet"], e["title"], "None / Delete", C_ALL, "Same CI updated, no new CI") for e in K.FOLLOW]))
-    parts.append(("Settings", 2, "CMDB settings save and read back the same",
-                  [(c["id"], c["sheet"], c["title"], (K.cfg_text(c["cfg"]) if "cfg" in c else " then ".join(K.cfg_text(x) for x in c.get("steps", []))),
-                    "1 Setting", "Saved values read back exactly") for c in K.SETTINGS]))
-    parts.append(("Refuse", 1, "Wrong values must be refused by the server",
-                  [(c["id"], c["sheet"], c["title"], K.cfg_text(c["cfg"]), "1 Setting", "Refused; saved settings unchanged") for c in K.REFUSE]))
-    rows = []
+        parts.append(("readd", "Re-add", 16, "#6f42c1", "CMDB is switched to No, then Yes. The full sync must start.",
+                      [dict(id="A01", sheet=["CMDB_01", "CMDB_02"], what="CMDB No &rarr; Yes on the saved SDP OD integration",
+                            cfg="CMDB Yes, Suspension=None, Deletion=None", checks="123",
+                            exp="Both saves accepted; full sync (CMDBAdditionTask) starts within 15 min")]))
+    parts.append(("sync", "Sync", 25, "#0b62c4", f"{len(K.SYNC_LABELS)} new monitors are created. No setting is touched.",
+                  [dict(id="N01", sheet=["CMDB_97", "CMDB_105", "CMDB_117", "CMDB_118", "CMDB_123", "CMDB_131", "CMDB_132", "CMDB_133", "CMDB_235"],
+                        what=f"{len(K.SYNC_LABELS)} new website / ping / port monitors sync as CIs", cfg="", checks="1234",
+                        exp="One CI per monitor; name, Monitor ID, host, IP, port, tags, groups, location correct")]))
+    parts.append(("existing", "Existing CIs", 5, "#1a7f37", "CIs that were already in SDP keep working.",
+                  [dict(id="X01", sheet=["CMDB_06", "CMDB_70", "CMDB_131", "CMDB_132", "CMDB_133"],
+                        what="Up to 12 existing monitors: their CIs are still right", cfg="", checks="34",
+                        exp="CI present, no duplicate, fields correct")]))
+    ed = [dict(id=e["id"], sheet=e["sheet"], what=f"{E(e['title'])}<div class='sm'>{E(mon(e['label']))}</div>", cfg="",
+               checks="1234", exp="Same CI updated, no new CI") for e in K.EDITS]
+    parts.append(("edits", "Monitor edits", 15, "#0a7ea4", "A change on the monitor must update the same CI.", ed))
+    fo = [dict(id=e["id"], sheet=e["sheet"], what=f"{E(e['title'])}<div class='sm'>{E(mon(e['label']))}</div>",
+               cfg="Suspension=None, Deletion=Delete", checks="1234", exp="Same CI updated, no new CI") for e in K.FOLLOW]
+    parts.append(("follow", "Follow-up edits", 20, "#0a7ea4", "More changes on the same monitors.", fo))
+    st = [dict(id=c["id"], sheet=c["sheet"], what=E(c["title"]),
+               cfg=cfgtxt(c["cfg"]) if "cfg" in c else " then ".join(cfgtxt(x) for x in c.get("steps", [])),
+               checks="1", exp="Saved values read back exactly") for c in K.SETTINGS]
+    parts.append(("settings", "Settings", 2, "#5f6b7a", "CMDB settings save and read back the same.", st))
+    rf = [dict(id=c["id"], sheet=c["sheet"], what=E(c["title"]), cfg=cfgtxt(c["cfg"]), checks="1",
+               exp="Refused; saved settings unchanged") for c in K.REFUSE]
+    parts.append(("refuse", "Wrong values", 1, "#c62828", "Wrong values must be refused by the server.", rf))
+    ro = []
     for r in K.ROUNDS:
-        what = "; ".join(f"{acts.get(x[0], x[0])} {', '.join(x[1])}" for x in r.get("actions", []))
-        exp = ", ".join(f"{k}: {v}" for k, v in (r.get("expect") or {}).items())
-        rows.append((r["id"], r["sheet"], r["title"] + (f"<br><small>Steps: {E(what)}</small>" if what else ""),
-                     K.cfg_text(r["cfg"]), C_ALL, exp or "-"))
-    parts.append(("Rounds", 180, "Suspend / activate / delete with every None / Delete / Custom Status mix", rows))
-    parts.append(("Final", 25, "Rounds that need two more syncs (resume cases) checked again",
-                  [(r["id"] + "-final", r["sheet"], r["title"] + " (after two syncs)", K.cfg_text(r["cfg"]), "4 CI",
-                    ", ".join(f"{k}: {v}" for k, v in r["final"].items())) for r in K.ROUNDS if r.get("final")]))
-    sheet = sorted({x for _, _, _, cs in parts for c in cs for x in c[1]}, key=lambda x: int(x.split("_")[1]))
-    n_cases = sum(len(cs) for _, _, _, cs in parts)
-    n_mon = len(K.SYNC_LABELS) + len({lab for r in K.ROUNDS for x in r.get("actions", []) + r.get("pre", {}).get("actions", []) for lab in x[1]})
-    mins = sum(m for _, m, _, _ in parts) + 1
-    setup = "Re-add (CMDB No -> Yes, then test)" if a.setup == "readd" else "Test existing integration (as saved)"
-    summ = "".join(f"<tr><td><a href='#p{i}'>{E(p)}</a></td><td>{E(w)}</td><td>{len(cs)}</td><td>{m} min</td></tr>"
-                   for i, (p, m, w, cs) in enumerate(parts))
-    body = []
-    for i, (p, m, w, cs) in enumerate(parts):
-        trs = "".join(f"<tr><td>{E(c[0])}</td><td>{E(', '.join(c[1]))}</td><td>{c[2] if '<small>' in c[2] else E(c[2])}</td>"
-                      f"<td>{E(c[3])}</td><td>{E(c[4])}</td><td>{E(c[5])}</td><td class=nr>Not run</td></tr>" for c in cs)
-        body.append(f"<h2 id='p{i}'>{E(p)} <small>({len(cs)} cases, about {m} min)</small></h2><p>{E(w)}</p>"
-                    f"<table><tr><th>Case</th><th>Sheet IDs</th><th>What is tested</th><th>CMDB settings used</th>"
-                    f"<th>Checks</th><th>Expected</th><th>Result</th></tr>{trs}</table>")
-    doc = f"""<!doctype html><meta charset="utf-8"><title>CMDB plan {E(a.account)}</title>
-<style>body{{font:14px -apple-system,Segoe UI,Arial;margin:24px;color:#222}}table{{border-collapse:collapse;width:100%;margin:8px 0 20px}}
-td,th{{border:1px solid #ddd;padding:6px;vertical-align:top;text-align:left}}th{{background:#f3f5f8}}h2 small{{color:#777;font-weight:normal}}
-.box{{background:#f7f9fc;border:1px solid #dde3ec;padding:12px 16px;border-radius:6px}}.nr{{color:#777}}</style>
-<h1>CMDB automation plan - ServiceDesk Plus Cloud (SDP OD)</h1>
-<div class=box><b>PLAN ONLY - nothing was run or changed.</b> This lists what a full run does.<br>
-Account <b>{E(a.account)}</b> · grid <b>{E(a.grid)}</b> · integration: <b>{E(setup)}</b> · made {E(time.strftime("%d %b %Y %H:%M"))}<br>
-<b>{n_cases}</b> cases · <b>{len(sheet)}</b> test-plan IDs covered · about <b>{n_mon}</b> test monitors created ("CMDB AUTO {E(a.account)} ...") · about <b>{mins // 60} h {mins % 60} min</b></div>
-<h2>How every case is checked</h2>
-<p>A case passes only when every check it has passes. Local logs are part of every run: if they cannot be read, the run is BLOCKED.</p>
-<table><tr><th>#</th><th>Check</th><th>How</th></tr>
-<tr><td>1</td><td>Setting</td><td>Site24x7 API: the CMDB settings saved and read back</td></tr>
-<tr><td>2</td><td>App log</td><td>Site24x7 CMDB app log: "Success-{{Add, Update, Delete}}" counts</td></tr>
-<tr><td>3</td><td>Local logs</td><td>logs.localzoho.com: the CMDB task started for this account, the SDP reply, no CMDB error lines</td></tr>
-<tr><td>4</td><td>CI in SDP</td><td>SDP CMDB API: the CI exists once, its state and every field match the monitor</td></tr></table>
-<h2>Parts</h2><table><tr><th>Part</th><th>What</th><th>Cases</th><th>Time</th></tr>{summ}</table>
-{''.join(body)}
-<h2>Test-plan IDs covered ({len(sheet)})</h2><p><small>{E(', '.join(sheet))}</small></p>"""
-    open(path, "w").write(doc)
+        steps = "".join(f"<li>{E(ACT.get(x[0], x[0]))}: {E(', '.join(mon(l) for l in x[1]))}</li>" for x in r.get("actions", []))
+        ro.append(dict(id=r["id"], sheet=r["sheet"], what=f"{E(r['title'])}" + (f"<ul class='steps'>{steps}</ul>" if steps else ""),
+                       cfg=cfgtxt(r["cfg"]), checks="1234", exp=outcome(r.get("expect")) or "-", raw=True))
+    parts.append(("rounds", "Suspend / delete rounds", 180, "#a15c00",
+                  "Suspend, activate and delete with every None / Delete / Custom Status mix.", ro))
+    fi = [dict(id=r["id"] + "-final", sheet=r["sheet"], what=E(r["title"]) + "<div class='sm'>checked again after two syncs</div>",
+               cfg=cfgtxt(r["cfg"]), checks="4", exp=outcome(r["final"]), raw=True) for r in K.ROUNDS if r.get("final")]
+    parts.append(("final", "Final checks", 25, "#5f6b7a", "Resume cases need two more syncs, so they are checked at the end.", fi))
+
+    ids = sorted({x for p in parts for c in p[5] for x in c["sheet"]}, key=lambda x: int(x.split("_")[1]))
+    n_cases = sum(len(p[5]) for p in parts)
+    n_mon = len(K.SYNC_LABELS) + len({l for r in K.ROUNDS for x in r.get("actions", []) + r.get("pre", {}).get("actions", []) for l in x[1]})
+    mins = sum(p[2] for p in parts) + 1
+    setup = "Re-add (CMDB No &rarr; Yes, then test)" if a.setup == "readd" else "Test existing integration (as saved)"
+
+    bar = "".join(f'<a href="#{k}" style="flex:{m};background:{c}" title="{E(n)}: about {m} min"><span>{E(n)}</span></a>'
+                  for k, n, m, c, _, _ in parts)
+    legend = "".join(f'<a href="#{k}"><i style="background:{c}"></i>{E(n)} <span class="muted">{m} min</span></a>'
+                     for k, n, m, c, _, _ in parts)
+    tiles = "".join(f'<div class="tile"><div class="n">{v}</div><div class="l">{l}</div></div>' for v, l in (
+        (n_cases, "cases"), (len(ids), "test-plan IDs"), (n_mon, "test monitors"), (len(parts), "parts"),
+        (f"{mins // 60} h {mins % 60:02d} m", "estimated time")))
+    ckcards = "".join(f'<div class="cc"><div class="cn">{n}</div><div><b>{E(t)}</b><div class="sm">{E(d)}</div></div></div>'
+                      for n, t, d in CHECKS)
+    secs = []
+    for k, n, m, c, intro, cs in parts:
+        trs = "".join(
+            f"<tr><td class='id'>{E(x['id'])}</td><td>{x['what']}<div class='sids'>{sheet(x['sheet'])}</div></td>"
+            f"<td>{setting(x['cfg'])}</td><td>{pills(x['checks'])}</td><td class='exp'>{x['exp'] if x.get('raw') else E(x['exp'])}</td>"
+            f"<td><span class='v'>Not run</span></td></tr>" for x in cs)
+        secs.append(f"""<details id="{k}" open><summary><span class="dot" style="background:{c}"></span><b>{E(n)}</b>
+<span class="muted">· {len(cs)} case{'s' if len(cs) != 1 else ''} · about {m} min</span><span class="intro">{E(intro)}</span></summary>
+<div class="tw"><table class="mx"><thead><tr><th style="width:70px">Case</th><th>What is tested</th><th style="width:200px">CMDB settings</th>
+<th style="width:110px">Checks</th><th style="width:230px">Expected</th><th style="width:80px">Result</th></tr></thead><tbody>{trs}</tbody></table></div></details>""")
+
+    css = """:root{--bg:#f5f6f8;--card:#fff;--ink:#16191d;--mut:#667080;--line:#e3e6ea;--blue:#0b62c4}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 18px 40px}h1{font-size:22px;margin:0}
+h2{font-size:15px;margin:26px 0 10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}html{scroll-behavior:smooth}
+.meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 18px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:12px 0 14px;font-size:13.5px}
+.meta span{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.banner{border-radius:10px;padding:16px 20px;color:#fff;font-size:17px;font-weight:600;background:var(--blue)}
+.banner small{display:block;font-weight:400;font-size:13px;opacity:.92;margin-top:2px}
+.tiles{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}.tile{flex:1;min-width:130px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+.tile .n{font-size:26px;font-weight:700}.tile .l{font-size:12px;color:var(--mut)}
+.bar{display:flex;height:34px;border-radius:8px;overflow:hidden;border:1px solid var(--line)}
+.bar a{display:flex;align-items:center;justify-content:center;color:#fff;text-decoration:none;font-size:11.5px;font-weight:600;min-width:6px;overflow:hidden;white-space:nowrap;border-right:1px solid rgba(255,255,255,.5)}
+.bar a span{padding:0 6px;overflow:hidden;text-overflow:ellipsis}.bar a:hover{filter:brightness(1.1)}
+.ccs{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.cc{display:flex;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.cn{flex:none;width:28px;height:28px;border-radius:50%;background:#e8f1fc;color:var(--blue);font-weight:700;display:flex;align-items:center;justify-content:center}
+@media(max-width:800px){.ccs{grid-template-columns:1fr 1fr}.meta{grid-template-columns:1fr 1fr}}
+details{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:12px;scroll-margin-top:12px}
+summary{cursor:pointer;padding:12px 16px;font-size:15px}details[open] summary{border-bottom:1px solid var(--line)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}
+.intro{display:block;color:var(--mut);font-size:13px;margin:2px 0 0 18px}
+.tw{overflow-x:auto}table{border-collapse:collapse;width:100%}.mx th,.mx td{border-bottom:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+.mx thead th{background:#fafbfc;font-weight:600;font-size:12.5px;color:var(--mut)}.mx tr:last-child td{border-bottom:0}
+.id{font-weight:700;font-family:ui-monospace,Menlo,monospace}.sm{font-size:12px;color:var(--mut)}
+.sids{margin-top:4px}.sid{display:inline-block;font:11px ui-monospace,Menlo,monospace;background:#f1f3f5;color:#444;border-radius:4px;padding:0 5px;margin:2px 4px 0 0}
+.cfg{display:inline-block;font-size:12px;background:#fff4e0;color:#7a4a00;border-radius:6px;padding:2px 8px}
+.cks{white-space:nowrap}.ck{display:inline-flex;align-items:center;justify-content:center;width:21px;height:21px;border-radius:50%;font-size:11px;font-weight:700;margin-right:3px;background:#f1f3f5;color:#c0c5cc}
+.ck.on{background:var(--blue);color:#fff}.leg{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;font-size:12.5px}
+.leg a{color:inherit;text-decoration:none}.leg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.exp{font-size:13px}.v{font-weight:700;font-size:12px;padding:1px 8px;border-radius:12px;color:#5f6b7a;background:#eef0f3;white-space:nowrap}
+.steps{margin:4px 0 0;padding-left:18px;font-size:12.5px;color:#333}.muted{color:var(--mut);font-weight:400}
+.idl{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}.foot{color:var(--mut);font-size:12px;margin-top:26px}"""
+    doc = f"""<!doctype html><html><head><meta charset="utf-8"><title>CMDB plan - {E(a.account)}</title><style>{css}</style></head>
+<body><div class="wrap">
+<h1>CMDB Automation Plan &mdash; ServiceDesk Plus Cloud</h1>
+<div class="meta"><div><span>Account</span>{E(a.account)}</div><div><span>Grid</span>{E(a.grid)}</div>
+<div><span>Integration</span>{setup}</div><div><span>Made</span>{E(time.strftime("%d %b %Y %H:%M"))}</div>
+<div><span>Test monitors</span>"CMDB AUTO {E(a.account)} ..."</div><div><span>Tool</span>SDP OD (ServiceNow, Halo next)</div></div>
+<div class="banner">&#9776; PLAN &mdash; nothing was run or changed<small>This page lists every case a full run does, how each is checked and what result is expected.</small></div>
+<div class="tiles">{tiles}</div>
+<h2>Run order</h2><div class="bar">{bar}</div><div class="leg">{legend}</div>
+<h2>How every case is checked</h2><div class="ccs">{ckcards}</div>
+<p class="sm">In the Checks column a blue circle means the case uses that check, e.g. <span class="cks"><span class="ck on">1</span><span class="ck">2</span><span class="ck">3</span><span class="ck">4</span></span> = Setting only. A case passes only when every check it has passes. Local logs are part of every run: if they cannot be read, the run is BLOCKED.</p>
+<h2>Cases</h2>{''.join(secs)}
+<h2>Test-plan IDs covered ({len(ids)})</h2><div class="idl">{sheet(ids)}</div>
+<div class="foot">Plan only. A full run fills the Result column with PASS / FAIL / BLOCKED and the evidence of each check. No passwords or tokens are in this report.</div>
+</div></body></html>"""
+    open(path, "w", encoding="utf-8").write(doc)
 
 
 def plan(a):
