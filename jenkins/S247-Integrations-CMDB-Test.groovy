@@ -308,8 +308,9 @@ pipeline {
                                     worst=0
                                     for t in $CMDB_TOOLS; do
                                         echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --tool $t --setup $CMDB_SETUP $CMDB_FLAG ---"
-                                        python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$t" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null
-                                        r=$?
+                                        # Jenkins runs sh with -e: "|| r=$?" keeps a blocked tool from stopping the next one
+                                        r=0
+                                        python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$t" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null || r=$?
                                         if [ $r -gt $worst ]; then worst=$r; fi
                                     done
                                     exit $worst
