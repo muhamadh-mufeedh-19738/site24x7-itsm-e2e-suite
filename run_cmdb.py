@@ -100,6 +100,10 @@ class Run:
     # ------------------------------------------------------------ preflight
     def preflight(self):
         P = {}
+        if self.a.tool in OWN and self.a.setup == "existing":
+            used = self.s.use_existing_cmdb()
+            if used:
+                P["uses"] = f"Test existing: '{used}' is the {self.tool_name} integration that syncs CMDB here - testing it as saved"
         d = self.s.sdpod()
         own = OWN.get(self.a.tool, {}).get("name")
         if not d and own and self.a.setup == "readd":
@@ -256,6 +260,12 @@ class Run:
             m["state"] = {"suspend": "suspended", "activate": "active", "delete": "deleted"}[verb]
             steps.append(f"{now()} {verb} {lab} ({m['name']}) -> HTTP {c} {msg}")
 
+    def integ_name(self):
+        """Name of the integration under test (own one, or the existing one chosen in preflight)."""
+        if self.a.tool not in OWN:
+            return None
+        return self.s.use or OWN[self.a.tool]["name"]
+
     def lines(self, t0):
         if not self.logs_ok:
             return None
@@ -266,9 +276,21 @@ class Run:
             # Only this tool's lines: the new sender names its tool as service=<type>,
             # the summary lines name the integration.
             other = re.compile(r"service=(?!%s\b)\d+" % SERVICE_TYPE[self.a.tool])
-            own = OWN.get(self.a.tool, {}).get("name")
-            return [x for x in ls if not other.search(x["msg"])
-                    and not (own and "IntegrationName" in x["msg"] and own not in x["msg"])]
+            svc = re.compile(r"service=(\d+)")
+            own = self.integ_name()
+            keep, last = [], {}  # last service seen on each thread
+            for x in sorted(ls, key=lambda x: x["t"]):
+                hit = svc.search(x["msg"])
+                if hit:
+                    last[x["thread"]] = hit.group(1)
+                elif last.get(x["thread"], SERVICE_TYPE[self.a.tool]) != SERVICE_TYPE[self.a.tool]:
+                    continue  # untagged line written while this thread was sending another tool (09 Dec: Halo IPv4 line)
+                if other.search(x["msg"]):
+                    continue
+                if own and "IntegrationName" in x["msg"] and own not in x["msg"]:
+                    continue
+                keep.append(x)
+            return keep
         except zlogs.LogsBlocked as e:
             self.R["blockers"].append(str(e))
             self.logs_ok = False
@@ -320,7 +342,7 @@ class Run:
             return {"verdict": "BLOCKED", "why": r["error"]}
         ents = r["entries"]
         if self.a.tool in OWN:  # only our own integration's entries
-            ents = [e for e in ents if e.get("integration") == OWN[self.a.tool]["name"]]
+            ents = [e for e in ents if e.get("integration") == self.integ_name()]
         fails = [e for e in ents if not (e["message"] or "").startswith("Success")]
         return {"verdict": "FAIL" if fails else ("PASS" if ents else "INFO"),
                 "why": "app log shows a failed CMDB sync" if fails else ("" if ents else "no CMDB_SYNC entry in this window"),
@@ -341,7 +363,11 @@ class Run:
         m = self.M[lab]
         mon = self.s.monitor(m["monitor_id"]) or {}
         tags = m.get("tag_names") or []
-        return F.compare(x["ci"], mon, m["kind"], m["monitor_id"], tag_names=tags)
+        return F.compare(x["ci"], mon, m["kind"], m["monitor_id"], tag_names=tags, no_id_column=self.no_id(m["kind"]))
+
+    def no_id(self, kind):
+        """ServiceNow website CIs have no Monitor ID column (u_cmdb_ci_application)."""
+        return self.a.tool == "servicenow" and kind == "URL"
 
     def add_case(self, c):
         checks = [v for k, v in c.items() if k in ("setting", "applog", "logs", "ci") and isinstance(v, dict)]
@@ -376,9 +402,14 @@ class Run:
                 rows.append({"monitor": m["display_name"], "verdict": "FAIL", "why": "no CI for this existing monitor"})
                 res = "FAIL"
                 continue
-            fr = F.compare(x["ci"], m, m["type"], m["monitor_id"])
+            fr = F.compare(x["ci"], m, m["type"], m["monitor_id"], no_id_column=self.no_id(m["type"]))
             v = F.summary(fr)
-            if x["count"] > 1:
+            if x["count"] > 1 and self.no_id(m["type"]):
+                # no Monitor ID in the class: other accounts on the shared instance can have the same host
+                fr = fr + [{"field": "duplicates", "expected": 1, "actual": x["count"], "verdict": "WARN",
+                            "why": "same host - may be another account's CI (no Monitor ID to tell them apart)"}]
+                v = "FAIL" if v == "FAIL" else "WARN"
+            elif x["count"] > 1:
                 v, fr = "FAIL", fr + [{"field": "duplicates", "expected": 1, "actual": x["count"], "verdict": "FAIL", "why": ""}]
             res = "FAIL" if v == "FAIL" else res
             rows.append({"monitor": m["display_name"], "verdict": v, "fields": fr})
@@ -394,6 +425,12 @@ class Run:
         if w.get("seen"):  # give a second cycle for monitors created just before the first one
             w2 = self.wait_task("CMDBNotifierTask", time.time(), WAIT_1066)
             w["second"] = w2.get("seen")
+            # 09 Dec: new ping CIs arrived only on the THIRD cycle (21 min after creation).
+            # Wait up to 2 more cycles while some new monitor still has no CI.
+            for extra in ("third", "fourth"):
+                if not any(not self.ci(lab).get("exists") for lab in K.SYNC_LABELS):
+                    break
+                w[extra] = self.wait_task("CMDBNotifierTask", time.time(), WAIT_1066).get("seen")
         self.synced_once = bool(w.get("seen"))
         rows, res = [], "PASS"
         for lab in K.SYNC_LABELS:

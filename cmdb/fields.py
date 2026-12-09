@@ -42,7 +42,7 @@ def expected_name(mon, kind):
     return _host(mon, kind) if kind == "URL" else (mon.get("display_name") or "")
 
 
-def compare(ci, mon, kind, mid, tag_names=None, group_names=None):
+def compare(ci, mon, kind, mid, tag_names=None, group_names=None, no_id_column=False):
     """mon = GET /monitors/<id> data. tag_names / group_names = names the monitor really has."""
     a = _attrs(ci)
     host = _host(mon, kind)
@@ -54,8 +54,14 @@ def compare(ci, mon, kind, mid, tag_names=None, group_names=None):
     # Monitor ID (CMDB_131/132: mandatory on every CI)
     ids = {str(a.get(k)) for k in ("txt_monitor_id", "txt_monitorid") if a.get(k)}
     ids |= {str(m.get("integration_id")) for m in ci.get("integration_mapping") or [] if m.get("integration_id")}
-    out.append(_row("Monitor ID", mid, ", ".join(sorted(ids)) or "(none)", str(mid) in ids,
-                    "every CI must carry the Site24x7 monitor id"))
+    if no_id_column and not ids:
+        # ServiceNow website CIs (u_cmdb_ci_application) have no Monitor ID column at all.
+        # The test plan wants one (CMDB_131/132) - not proven a bug, ask the developer.
+        out.append(_row("Monitor ID", mid, "(no Monitor ID column in this CI class)", False,
+                        "the ServiceNow website table has no Monitor ID column - ask the developer", warn=True))
+    else:
+        out.append(_row("Monitor ID", mid, ", ".join(sorted(ids)) or "(none)", str(mid) in ids,
+                        "every CI must carry the Site24x7 monitor id"))
     # host / fqdn / ip / port
     if kind in ("PING", "PORT", "SMTP"):
         out.append(_row("txt_hostname", host, a.get("txt_hostname"), _norm(a.get("txt_hostname")).lower() == host.lower()))

@@ -82,12 +82,15 @@ class Snow:
             if k in FIELD_MAP and v not in (None, ""):
                 attrs[FIELD_MAP[k]] = v
         return {"id": rec.get("sys_id"), "name": rec.get("name"), "class": rec.get("sys_class_name"),
+                "created": rec.get("sys_created_on"),
                 "state": (rec.get("comments") or "").strip() or None, "ci_attributes": attrs,
                 "raw": {k: v for k, v in rec.items() if k.startswith("u_") or k in ("comments", "operational_status", "install_status")}}
 
     def find(self, kind, name):
         """All Site24x7 CIs (any u_cmdb_ci_* class) whose name equals `name`. Full records."""
-        rows = self._rows("cmdb_ci", f"name={name}^sys_class_nameSTARTSWITHu_cmdb_ci")
+        # newest first: a website CI has no Monitor ID, so an older CI with the same host
+        # (an earlier run, or another account on this shared instance) must not be read first
+        rows = self._rows("cmdb_ci", f"name={name}^sys_class_nameSTARTSWITHu_cmdb_ci^ORDERBYDESCsys_created_on")
         if rows is None:
             return {"error": "ServiceNow CMDB read failed"}
         out = []

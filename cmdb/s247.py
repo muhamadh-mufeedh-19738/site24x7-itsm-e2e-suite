@@ -33,6 +33,7 @@ class S247:
         self.account, self.grid_name, self.tool = account, grid_name, tool
         self.dir, self.grid, ck, cs = I.account_ctx(account, grid_name)
         self.api = I.Api(self.grid, ck, cs)
+        self.use = None  # name of the integration under test when it is not our own one (Test existing)
 
     def call(self, method, path, body=None):
         if path.startswith("/app/api"):
@@ -54,12 +55,28 @@ class S247:
                 d["name"] = "ServiceDesk Plus Cloud"
             return d
         o = OWN[self.tool]
-        own = [x for x in self.tool_services() if x.get("name") == o["name"]]
+        name = self.use or o["name"]
+        own = [x for x in self.tool_services() if x.get("name") == name]
         if not own:
             return None
         c, b = self.call("GET", f"/integration/{o['path']}/{own[0]['service_id']}")
         d = (b.get("data") or {}) if c == 200 else {}
-        return {"service_id": str(own[0]["service_id"]), "name": o["name"], "details": d} if d else None
+        return {"service_id": str(own[0]["service_id"]), "name": name, "details": d} if d else None
+
+    def use_existing_cmdb(self):
+        """Test existing: when our own integration does not sync CMDB, test the one that does.
+        Halo allows CMDB on only ONE Halo integration per account (09 Dec: "HALO CMDB Sanity").
+        Returns the name used, or None. Reads only, changes nothing."""
+        mine = self.sdpod()
+        if mine and mine["details"].get("cmdb_integration") is True:
+            return None
+        o = OWN[self.tool]
+        for x in self.tool_services():
+            c, b = self.call("GET", f"/integration/{o['path']}/{x['service_id']}")
+            if c == 200 and (b.get("data") or {}).get("cmdb_integration") is True:
+                self.use = x.get("name")
+                return self.use
+        return None
 
     def own_create(self, env=None):
         """Add the job's own integration (QA CMDB ServiceNow / QA CMDB Halo): same instance and credential
