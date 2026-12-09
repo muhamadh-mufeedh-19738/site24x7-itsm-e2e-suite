@@ -3,7 +3,7 @@
 // Runs run_cmdb.py from the suite on what is ALREADY on the grid (no deploy).
 //   Dry run = read-only checks: Site24x7 login, local logs, SDP CMDB access,
 //             current CMDB settings. Nothing is changed on any account.
-//   Plan    = only lists the cases a full run would do. Nothing is changed.
+//   Plan    = HTML report of every case a full run does. Nothing is run or changed.
 //   Full    = the real test: changes CMDB settings, creates "CMDB AUTO" test
 //             monitors. Settings are left as the test ends (backup written).
 // INTEGRATION:
@@ -135,7 +135,7 @@ pipeline {
         choice(name: 'ACCOUNT', choices: ['automation', 'tpt1', 'tpt'], description: 'Which Site24x7 account (its SDP OD details come from the Jenkins credentials S247_<ACCOUNT>_*).')
         choice(name: 'GRID', choices: ['integrations-qa', 'eum-dev', 's247integrations', 'pmclient'], description: 'Which grid. Nothing is deployed: the build already on the grid is tested.')
         choice(name: 'INTEGRATION', choices: ['Test existing integration', 'Re-add integration (CMDB No then Yes)'], description: 'Test existing = the saved SDP OD integration as it is (CMDB must already be Yes). Re-add = switch CMDB to No, then Yes, then test (covers a new CMDB set-up).')
-        choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - list the cases only (1 min)', 'Full run - CHANGES the account (about 4.5 h)'], description: 'Dry run and Plan change nothing. Full run changes CMDB settings and creates CMDB AUTO test monitors.')
+        choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - HTML report of all cases, runs nothing (1 min)', 'Full run - CHANGES the account (about 4.5 h)'], description: 'Dry run and Plan change nothing. Full run changes CMDB settings and creates CMDB AUTO test monitors.')
         string(name: 'TEST_NOTES', defaultValue: '', description: 'Why this run (shown on the build page)')
     }
 
@@ -205,10 +205,21 @@ pipeline {
                     sh 'set +x; python3 "$WORKSPACE/suite_tools.py" extract "$WORKSPACE/suite.tar.gz" "$WORKSPACE/suite"'
                     sh 'set +x; python3 "$WORKSPACE/suite_tools.py" start "$WORKSPACE"'
 
-                    // 2) Plan: no login, no secrets needed
+                    // 2) Plan: no login, no secrets needed. Writes the plan as an HTML report.
                     if (env.CMDB_FLAG == '') {
                         sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --setup "$CMDB_SETUP" < /dev/null'
-                        echo 'PLAN ONLY: nothing was changed.'
+                        sh 'set +x; python3 "$WORKSPACE/suite_tools.py" cmdbreport "$WORKSPACE"'
+                        publishHTML(target: [
+                            allowMissing         : false,
+                            alwaysLinkToLastBuild: true,
+                            keepAll              : true,
+                            reportDir            : 'suite-report',
+                            reportFiles          : 'cmdb_report.html',
+                            reportName           : 'CMDB Report'
+                        ])
+                        archiveArtifacts artifacts: 'suite-report/**', allowEmptyArchive: false
+                        if (params.TEST_NOTES) { currentBuild.description = params.TEST_NOTES }
+                        echo "PLAN ONLY: nothing was changed. Open 'CMDB Report' on the left."
                         return
                     }
 

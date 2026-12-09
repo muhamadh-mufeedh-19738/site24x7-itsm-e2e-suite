@@ -650,6 +650,77 @@ SDP CMDB: {E(str(pf.get('sdp_cmdb')))} · Settings backup: {E(str(pf.get('backup
     open(path, "w").write(doc)
 
 
+def write_plan_html(a, path):
+    """Plan report: every case a full run would do, for the team. Nothing is run."""
+    E = html.escape
+    acts = {"suspend": "suspend", "activate": "activate", "delete": "delete", "handdelete": "delete the CI by hand in SDP"}
+    C_ALL = "1 Setting · 2 App log · 3 Local logs · 4 CI"
+    parts = []  # (part, minutes, what, [(id, sheet, title, settings, checks, expected)])
+    if a.setup == "readd":
+        parts.append(("Re-add", 16, "CMDB switched to No, then Yes; the full sync must start",
+                      [("A01", ["CMDB_01", "CMDB_02"], "Re-add: CMDB No -> Yes saves and starts the full sync (CMDBAdditionTask)",
+                        "CMDB Yes, None / None", "1 Setting · 2 App log · 3 Local logs", "Both saves OK; CMDBAdditionTask starts within 15 min")]))
+    parts.append(("Sync", 25, f"{len(K.SYNC_LABELS)} new website / ping / port monitors, no setting touched",
+                  [("N01", ["CMDB_97", "CMDB_105", "CMDB_117", "CMDB_118", "CMDB_123", "CMDB_131", "CMDB_132", "CMDB_133", "CMDB_235"],
+                    f"{len(K.SYNC_LABELS)} new monitors sync as CIs with correct fields", "as saved", C_ALL,
+                    "One CI per monitor; name, Monitor ID, host, IP, port, tags, groups, location correct")]))
+    parts.append(("Existing", 5, "CIs that were already there keep working",
+                  [("X01", ["CMDB_06", "CMDB_70", "CMDB_131", "CMDB_132", "CMDB_133"], "Existing monitors already synced: CI present, fields correct",
+                    "as saved", "3 Local logs · 4 CI", "Up to 12 existing monitors: CI present, no duplicates, fields correct")]))
+    parts.append(("Edits", 15, "A monitor change must update the same CI",
+                  [(e["id"], e["sheet"], e["title"], "as saved", C_ALL, "Same CI updated, no new CI") for e in K.EDITS]))
+    parts.append(("Follow-up edits", 20, "More changes on the same monitors (Deletion = Delete)",
+                  [(e["id"], e["sheet"], e["title"], "None / Delete", C_ALL, "Same CI updated, no new CI") for e in K.FOLLOW]))
+    parts.append(("Settings", 2, "CMDB settings save and read back the same",
+                  [(c["id"], c["sheet"], c["title"], (K.cfg_text(c["cfg"]) if "cfg" in c else " then ".join(K.cfg_text(x) for x in c.get("steps", []))),
+                    "1 Setting", "Saved values read back exactly") for c in K.SETTINGS]))
+    parts.append(("Refuse", 1, "Wrong values must be refused by the server",
+                  [(c["id"], c["sheet"], c["title"], K.cfg_text(c["cfg"]), "1 Setting", "Refused; saved settings unchanged") for c in K.REFUSE]))
+    rows = []
+    for r in K.ROUNDS:
+        what = "; ".join(f"{acts.get(x[0], x[0])} {', '.join(x[1])}" for x in r.get("actions", []))
+        exp = ", ".join(f"{k}: {v}" for k, v in (r.get("expect") or {}).items())
+        rows.append((r["id"], r["sheet"], r["title"] + (f"<br><small>Steps: {E(what)}</small>" if what else ""),
+                     K.cfg_text(r["cfg"]), C_ALL, exp or "-"))
+    parts.append(("Rounds", 180, "Suspend / activate / delete with every None / Delete / Custom Status mix", rows))
+    parts.append(("Final", 25, "Rounds that need two more syncs (resume cases) checked again",
+                  [(r["id"] + "-final", r["sheet"], r["title"] + " (after two syncs)", K.cfg_text(r["cfg"]), "4 CI",
+                    ", ".join(f"{k}: {v}" for k, v in r["final"].items())) for r in K.ROUNDS if r.get("final")]))
+    sheet = sorted({x for _, _, _, cs in parts for c in cs for x in c[1]}, key=lambda x: int(x.split("_")[1]))
+    n_cases = sum(len(cs) for _, _, _, cs in parts)
+    n_mon = len(K.SYNC_LABELS) + len({lab for r in K.ROUNDS for x in r.get("actions", []) + r.get("pre", {}).get("actions", []) for lab in x[1]})
+    mins = sum(m for _, m, _, _ in parts) + 1
+    setup = "Re-add (CMDB No -> Yes, then test)" if a.setup == "readd" else "Test existing integration (as saved)"
+    summ = "".join(f"<tr><td><a href='#p{i}'>{E(p)}</a></td><td>{E(w)}</td><td>{len(cs)}</td><td>{m} min</td></tr>"
+                   for i, (p, m, w, cs) in enumerate(parts))
+    body = []
+    for i, (p, m, w, cs) in enumerate(parts):
+        trs = "".join(f"<tr><td>{E(c[0])}</td><td>{E(', '.join(c[1]))}</td><td>{c[2] if '<small>' in c[2] else E(c[2])}</td>"
+                      f"<td>{E(c[3])}</td><td>{E(c[4])}</td><td>{E(c[5])}</td><td class=nr>Not run</td></tr>" for c in cs)
+        body.append(f"<h2 id='p{i}'>{E(p)} <small>({len(cs)} cases, about {m} min)</small></h2><p>{E(w)}</p>"
+                    f"<table><tr><th>Case</th><th>Sheet IDs</th><th>What is tested</th><th>CMDB settings used</th>"
+                    f"<th>Checks</th><th>Expected</th><th>Result</th></tr>{trs}</table>")
+    doc = f"""<!doctype html><meta charset="utf-8"><title>CMDB plan {E(a.account)}</title>
+<style>body{{font:14px -apple-system,Segoe UI,Arial;margin:24px;color:#222}}table{{border-collapse:collapse;width:100%;margin:8px 0 20px}}
+td,th{{border:1px solid #ddd;padding:6px;vertical-align:top;text-align:left}}th{{background:#f3f5f8}}h2 small{{color:#777;font-weight:normal}}
+.box{{background:#f7f9fc;border:1px solid #dde3ec;padding:12px 16px;border-radius:6px}}.nr{{color:#777}}</style>
+<h1>CMDB automation plan - ServiceDesk Plus Cloud (SDP OD)</h1>
+<div class=box><b>PLAN ONLY - nothing was run or changed.</b> This lists what a full run does.<br>
+Account <b>{E(a.account)}</b> · grid <b>{E(a.grid)}</b> · integration: <b>{E(setup)}</b> · made {E(time.strftime("%d %b %Y %H:%M"))}<br>
+<b>{n_cases}</b> cases · <b>{len(sheet)}</b> test-plan IDs covered · about <b>{n_mon}</b> test monitors created ("CMDB AUTO {E(a.account)} ...") · about <b>{mins // 60} h {mins % 60} min</b></div>
+<h2>How every case is checked</h2>
+<p>A case passes only when every check it has passes. Local logs are part of every run: if they cannot be read, the run is BLOCKED.</p>
+<table><tr><th>#</th><th>Check</th><th>How</th></tr>
+<tr><td>1</td><td>Setting</td><td>Site24x7 API: the CMDB settings saved and read back</td></tr>
+<tr><td>2</td><td>App log</td><td>Site24x7 CMDB app log: "Success-{{Add, Update, Delete}}" counts</td></tr>
+<tr><td>3</td><td>Local logs</td><td>logs.localzoho.com: the CMDB task started for this account, the SDP reply, no CMDB error lines</td></tr>
+<tr><td>4</td><td>CI in SDP</td><td>SDP CMDB API: the CI exists once, its state and every field match the monitor</td></tr></table>
+<h2>Parts</h2><table><tr><th>Part</th><th>What</th><th>Cases</th><th>Time</th></tr>{summ}</table>
+{''.join(body)}
+<h2>Test-plan IDs covered ({len(sheet)})</h2><p><small>{E(', '.join(sheet))}</small></p>"""
+    open(path, "w").write(doc)
+
+
 def plan(a):
     print(__doc__)
     print(f"Account {a.account} on {a.grid}. Parts: {', '.join(a.only or PARTS)}")
@@ -658,6 +729,12 @@ def plan(a):
     print(f"Cases: existing 1, sync 1, edits {len(K.EDITS)}, follow {len(K.FOLLOW)}, settings {len(K.SETTINGS)}, "
           f"refuse {len(K.REFUSE)}, rounds {len(K.ROUNDS)} (+ final checks)")
     print("Rough time: preflight 1 min, sync 25 min, edits 15 min, follow 20 min, settings/refuse 3 min, rounds ~3 h, final 25 min.")
+    if getattr(a, "plan_report", False):
+        d = os.path.join(HERE, "accounts", a.account, "reports")
+        os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, f"cmdb_{time.strftime('%Y%m%d_%H%M')}_plan.html")
+        write_plan_html(a, out)
+        print("REPORT", out)
     print("\nNothing was changed. Add --run to really run.")
 
 
@@ -698,6 +775,7 @@ def main():
         check(a)
         return
     if not a.run:
+        a.plan_report = True
         plan(a)
         return
     r = Run(a)
