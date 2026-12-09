@@ -43,7 +43,10 @@ def chip(st):
 
 
 def worst(rows):
-    return max((r["status"] for r in rows), key=lambda s: RANK[s], default="PASS")
+    w = max((r["status"] for r in rows), key=lambda s: RANK[s], default="PASS")
+    # 9 Dec: Info only records what happened (no pass/fail rule), so a column
+    # with only Pass and Info shows a green Pass chip; each case still says Info
+    return "PASS" if w == "INFO" else w
 
 
 def main():
