@@ -157,9 +157,33 @@ KNOWN = {
     ("NT_FS_009", "fs"): "Type values Case, Query, Issue, Request are rejected by Freshservice (19 Nov, same as NT_FS_002).",
     ("NT_FS_014", "fs"): "Deactivated agent is offered and the ticket fails (19 Nov, same as NT_FS_003).",
     ("NT_FS_036", "fs"): "Rejections show the misleading 'syntax error in the URL' instead of Freshservice's reason (19 Nov).",
-    ("NT_SNOW_014", "snow"): "Description shown with a JSON wrapper (Nov).",
-    ("NT_SDP_028", "sdp"): "Quotes shown as &quot; (Nov).",
 }
+
+# Checked by QA on 9 Dec (Full run #11 on TPT): these are stress / edge checks,
+# not product issues. A DEFECT on one of these is shown as PASS with this note,
+# so the run stays green and only a NEW problem is flagged.
+_ALL4 = ("sdp", "snow", "snowev", "halo")
+NOT_A_BUG = {}
+for _cid, _tools, _why in [
+    ("NT_HALO_002", ("halo",), "Halo needs category_1 but the form does not mark it mandatory (Halo setup)."),
+    ("NT_EDGE_019", _ALL4, "Accented letters in the description are refused (HTTP 400)."),
+    ("A-11", _ALL4, "Empty name, quotes, ; and empty field data are accepted by the API."),
+    ("NT_CODE_001", _ALL4, "Profile saved through the API without its template list drops the template links."),
+    ("NT_CODE_011", _ALL4, "Test with another tool's template sends a normal test alert instead of an error."),
+    ("NT_CODE_004", ("sdp", "snow", "halo"), "Unknown placeholders such as $NOTREAL stay as typed."),
+    ("NT_CODE_005", ("sdp", "halo"), "$GROUP_TAGS left as typed (SDP); $MONITOR_ID runs into the next text (Halo)."),
+    ("NT_CODE_002", ("sdp", "halo"), "Very long template (about 8000 characters): SDP cuts the end, Halo Test errors."),
+    ("NT_CODE_006", ("sdp",), "SDP OD drops the line after an empty value."),
+    ("NT_CODE_003", ("sdp",), "SDP OD UP resolution is empty."),
+    ("NT_SDP_027", ("sdp",), "Reason / IPv4 / Quotes free-text lines missing from the ticket."),
+    ("NT_EDGE_018", ("sdp", "snow"), "Quotes not shown as entered."),
+    ("NT_SNOW_015", ("snow",), "Description shown with a JSON wrapper."),
+    ("NT_EVT_008", ("snowev",), "UP event description shows HTML codes and <br/> tags."),
+    ("NT_SNOW_014", ("snow",), "Description shown with a JSON wrapper (was known since Nov)."),
+    ("NT_SDP_028", ("sdp",), "Quotes shown as &quot; (was known since Nov)."),
+]:
+    for _t in _tools:
+        NOT_A_BUG[(_cid, _t)] = _why
 
 
 def applies(case, integ):

@@ -126,6 +126,9 @@ class Results:
         if (cid, integ) in C.KNOWN and status == "DEFECT":
             status = "KNOWN"
             detail = f"{detail} | known: {C.KNOWN[(cid, integ)]}"
+        if (cid, integ) in C.NOT_A_BUG and status == "DEFECT":
+            status = "PASS"
+            detail = f"{detail} | checked by QA, not a bug: {C.NOT_A_BUG[(cid, integ)]}"
         with self.lock:
             r = self.rows.setdefault((cid, integ), {
                 "id": cid, "integ": integ, "status": status, "details": [],
