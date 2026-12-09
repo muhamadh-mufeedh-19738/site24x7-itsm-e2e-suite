@@ -119,6 +119,10 @@ class Results:
         self.events = []
 
     def put(self, cid, integ, status, detail, ticket=None, evidence=None):
+        if status == "INFO":
+            # 9 Dec: every case is Pass or Defect only. An INFO line only
+            # recorded what happened with nothing wrong found, so it is a Pass
+            status = "PASS"
         down = TOOL_DOWN.get((DEF.get(integ) or {}).get("tool"))
         if status == "DEFECT" and down:
             status = "BLOCKED"
