@@ -22,6 +22,7 @@ Report: accounts/<account>/reports/cmdb_<time>.html and .json
 """
 import argparse
 import html
+import re
 import json
 import os
 import sys
@@ -36,15 +37,18 @@ from cmdb import zlogs  # noqa: E402
 from cmdb.s247 import S247  # noqa: E402
 from cmdb.sdpcmdb import Sdp, SdpBlocked, state_name  # noqa: E402
 from cmdb.snowcmdb import Snow, SnowBlocked  # noqa: E402
-from cmdb.s247 import SNOW_NAME  # noqa: E402
+from cmdb.halocmdb import Halo, HaloBlocked  # noqa: E402
+from cmdb.s247 import SNOW_NAME, OWN  # noqa: E402
 
 LOG_GRID = {"integrations-qa": "s247integrations-qa", "coreweb": "coreweb", "eum-dev": "s247eum_dev",
             "s247integrations": "s247_integrations"}
 PARTS = ["preflight", "sync", "existing", "edits", "follow", "settings", "refuse", "rounds", "final"]
 # ServiceNow step 1: its suspend / delete rounds (4 options incl. Change status) come in step 2
-PARTS_BY_TOOL = {"sdpod": PARTS, "servicenow": ["preflight", "sync", "existing", "edits"], "halo": []}
+PARTS_BY_TOOL = {"sdpod": PARTS, "servicenow": ["preflight", "sync", "existing", "edits"],
+                 "halo": ["preflight", "sync", "existing", "edits"]}
+SERVICE_TYPE = {"sdpod": "4", "servicenow": "11", "halo": "43"}  # ThirdPartyServices service types
 TOOL_NAMES = {"sdpod": "ServiceDesk Plus Cloud (SDP OD)", "servicenow": "ServiceNow", "halo": "HaloITSM"}
-NOT_BUILT = {"halo": "HaloITSM CMDB (asset) checks are not built yet - next after ServiceNow. Nothing was run for HaloITSM."}
+NOT_BUILT = {}  # tools whose checks are not written yet (report says BLOCKED)
 WEB = ["scikit-learn.org", "pytorch.org", "tensorflow.org", "keras.io", "huggingface.co", "opencv.org", "seaborn.pydata.org",
        "plotly.com", "bokeh.org", "dask.org", "ray.io", "airflow.apache.org", "superset.apache.org", "flink.apache.org",
        "hive.apache.org", "hbase.apache.org", "zookeeper.apache.org", "couchdb.apache.org", "solr.apache.org",
@@ -97,30 +101,37 @@ class Run:
     def preflight(self):
         P = {}
         d = self.s.sdpod()
-        if not d and self.a.tool == "servicenow" and self.a.setup == "readd":
+        own = OWN.get(self.a.tool, {}).get("name")
+        if not d and own and self.a.setup == "readd":
             if self.a.run:  # Re-add on a full run: the job adds its own integration first
-                sid, msg = self.s.snow_create()
-                log(f"created '{SNOW_NAME}':", sid, msg)
-                P["created"] = f"{SNOW_NAME} {sid or 'NOT created'} ({msg})"
+                sid, msg = self.s.own_create(self.env)
+                log(f"created '{own}':", sid, msg)
+                P["created"] = f"{own} {sid or 'NOT created'} ({msg})"
                 d = self.s.sdpod() if sid else None
             else:
-                P["integration"] = f"not there yet - a full run with Re-add creates '{SNOW_NAME}'"
+                P["integration"] = f"not there yet - a full run with Re-add creates '{own}'"
         if "integration" not in P:
             P["integration"] = f"found: {d['name']} ({d['service_id']})" if d else "MISSING"
         if not d and "not there yet" not in P["integration"]:
             self.R["blockers"].append(f"No {self.tool_name} integration for the CMDB test in this account"
-                                      + (f" ('{SNOW_NAME}'). Choose Re-add in Jenkins to create it." if self.a.tool == "servicenow" else ""))
+                                      + (f" ('{own}'). Choose Re-add in Jenkins to create it." if own else ""))
         elif d:
+            if self.a.tool in OWN:
+                ok_host, msg = self.s.own_instance_check(self.env, fix=bool(self.a.run and self.a.setup == "readd"))
+                P["instance"] = msg
+                log("instance:", msg)
+                if not ok_host:
+                    self.R["blockers"].append(msg)
             bk = os.path.join(self.s.dir, f"cmdb_backup_{d['service_id']}_{time.strftime('%Y%m%d_%H%M')}.json")
             json.dump(d, open(bk, "w"), indent=1)
             os.chmod(bk, 0o600)
             P["backup"] = os.path.basename(bk)
             P["cmdb_before"] = self.s.stored()
         try:
-            self.sdp = Snow(self.env) if self.a.tool == "servicenow" else Sdp(self.env)
+            self.sdp = {"servicenow": Snow, "halo": Halo}.get(self.a.tool, Sdp)(self.env)
             self.sdp.check_access()
             P["sdp_cmdb"] = "readable"
-        except (SdpBlocked, SnowBlocked) as e:
+        except (SdpBlocked, SnowBlocked, HaloBlocked) as e:
             P["sdp_cmdb"] = str(e)
             self.R["blockers"].append(str(e))
             self.sdp = None
@@ -220,7 +231,7 @@ class Run:
         cis = [c for c in cis if not (c.get("ci_attributes") or {}).get("txt_monitor_id")
                or str(c["ci_attributes"]["txt_monitor_id"]) == mid]
         return {"exists": bool(cis), "count": len(cis), "ci": cis[0] if cis else None,
-                "state": (self.sdp.state(cis[0]) if self.a.tool == "servicenow" else state_name(cis[0])) if cis else None, "id": cis[0]["id"] if cis else None}
+                "state": (self.sdp.state(cis[0]) if self.a.tool != "sdpod" else state_name(cis[0])) if cis else None, "id": cis[0]["id"] if cis else None}
 
     def act(self, verb, labs, steps):
         if verb.startswith("bulk_"):
@@ -249,7 +260,15 @@ class Run:
         if not self.logs_ok:
             return None
         try:
-            return zlogs.cmdb_lines(self.uid, self.lg, t0, time.time())
+            # Any grid: CMDB tasks of this account can run on another grid's scheduler
+            # (09 Dec: CMDBAdditionTask of automation ran on pmclient). The user id is the account's own.
+            ls = zlogs.cmdb_lines(self.uid, None, t0, time.time())
+            # Only this tool's lines: the new sender names its tool as service=<type>,
+            # the summary lines name the integration.
+            other = re.compile(r"service=(?!%s\b)\d+" % SERVICE_TYPE[self.a.tool])
+            own = OWN.get(self.a.tool, {}).get("name")
+            return [x for x in ls if not other.search(x["msg"])
+                    and not (own and "IntegrationName" in x["msg"] and own not in x["msg"])]
         except zlogs.LogsBlocked as e:
             self.R["blockers"].append(str(e))
             self.logs_ok = False
@@ -300,8 +319,8 @@ class Run:
         if "error" in r:
             return {"verdict": "BLOCKED", "why": r["error"]}
         ents = r["entries"]
-        if self.a.tool == "servicenow":  # only our own ServiceNow integration's entries
-            ents = [e for e in ents if e.get("integration") == SNOW_NAME]
+        if self.a.tool in OWN:  # only our own integration's entries
+            ents = [e for e in ents if e.get("integration") == OWN[self.a.tool]["name"]]
         fails = [e for e in ents if not (e["message"] or "").startswith("Success")]
         return {"verdict": "FAIL" if fails else ("PASS" if ents else "INFO"),
                 "why": "app log shows a failed CMDB sync" if fails else ("" if ents else "no CMDB_SYNC entry in this window"),
@@ -674,7 +693,7 @@ def write_plan_html(a, path):
     E = html.escape
     KIND = {"W": "Website", "F": "Website", "P": "Ping", "G": "Ping", "T": "Port", "H": "Port"}
     T = TOOL_NAMES[a.tool]
-    TS = "SDP" if a.tool == "sdpod" else "ServiceNow"
+    TS = {"sdpod": "SDP", "servicenow": "ServiceNow", "halo": "Halo"}[a.tool]
     ACT = {"suspend": "Suspend", "activate": "Activate", "delete": "Delete", "handdel": f"Delete CI by hand in {TS}",
            "bulk_suspend": "Bulk suspend", "bulk_activate": "Bulk activate", "bulk_delete": "Bulk delete"}
     OUT = {"kept": "CI kept as it is", "gone": "CI deleted", "exists": "CI present",
@@ -723,7 +742,7 @@ def write_plan_html(a, path):
     parts = []  # (key, name, minutes, colour, intro, [case dict])
     if a.setup == "readd":
         parts.append(("readd", "Re-add", 16, "#6f42c1", "CMDB is switched to No, then Yes. The full sync must start.",
-                      [dict(id="A01", sheet=["CMDB_01", "CMDB_02"], what=f"CMDB No &rarr; Yes on the {E(T if a.tool == 'sdpod' else SNOW_NAME)} integration",
+                      [dict(id="A01", sheet=["CMDB_01", "CMDB_02"], what=f"CMDB No &rarr; Yes on the {E(OWN[a.tool]['name'] if a.tool in OWN else T)} integration",
                             cfg="CMDB Yes, Suspension=None, Deletion=None", checks="123",
                             exp="Both saves accepted; full sync (CMDBAdditionTask) starts within 15 min")]))
     parts.append(("sync", "Sync", 25, "#0b62c4", f"{len(K.SYNC_LABELS)} new monitors are created. No setting is touched.",

@@ -19,7 +19,13 @@ CMDB_KEYS = ("cmdb_integration", "cmdb_selection_type", "monitor_types", "action
 
 
 SNOW_NAME = "QA CMDB ServiceNow"  # the CMDB job's own ServiceNow integration (no tickets: is_incident_api 3 = None)
+HALO_NAME = "QA CMDB Halo"        # the CMDB job's own HaloITSM integration
 SNOW_DROP = ("service_id", "service_status", "is_edit_allowed")
+# The job's own integration per tool: type id, API path, name, extra values when created.
+OWN = {"servicenow": {"type": "11", "path": "service_now", "name": SNOW_NAME, "extra": {"is_incident_api": 3}},
+       "halo": {"type": "43", "path": "halo_itsm", "name": HALO_NAME, "extra": {}}}
+# Halo has no suspension action (security-json-rest-api.xml template haloITSM): never send these keys
+HALO_NO_KEYS = ("action_on_suspension", "ci_fields_on_suspension", "ci_fields_on_deletion")
 
 
 class S247:
@@ -36,9 +42,9 @@ class S247:
     # ---------------- the integration under test ----------------
     # Both tools are returned in one shape: {"service_id", "name", "details": {... CMDB keys ...}}.
     # SDP OD keeps the CMDB keys under "details"; ServiceNow keeps them at the top level.
-    def snow_services(self):
+    def tool_services(self):
         c, b = self.call("GET", "/third_party_services")
-        return [x for x in (b.get("data") or []) if str(x.get("type")) == "11"] if c == 200 else []
+        return [x for x in (b.get("data") or []) if str(x.get("type")) == OWN[self.tool]["type"]] if c == 200 else []
 
     def sdpod(self):
         if self.tool == "sdpod":
@@ -47,25 +53,24 @@ class S247:
             if d:
                 d["name"] = "ServiceDesk Plus Cloud"
             return d
-        own = [x for x in self.snow_services() if x.get("name") == SNOW_NAME]
+        o = OWN[self.tool]
+        own = [x for x in self.tool_services() if x.get("name") == o["name"]]
         if not own:
             return None
-        c, b = self.call("GET", f"/integration/service_now/{own[0]['service_id']}")
+        c, b = self.call("GET", f"/integration/{o['path']}/{own[0]['service_id']}")
         d = (b.get("data") or {}) if c == 200 else {}
-        return {"service_id": str(own[0]["service_id"]), "name": SNOW_NAME, "details": d} if d else None
+        return {"service_id": str(own[0]["service_id"]), "name": o["name"], "details": d} if d else None
 
-    def snow_create(self):
-        """Add 'QA CMDB ServiceNow': same instance and credential profile as an existing ServiceNow
-        integration, ticket type None, no monitors for alerts. Returns (service_id or None, message)."""
-        src = [x for x in self.snow_services() if x.get("name") != SNOW_NAME]
-        if not src:
-            return None, "no ServiceNow integration in this account to copy the instance and credential from"
-        c, b = self.call("GET", f"/integration/service_now/{src[0]['service_id']}")
-        d = (b.get("data") or {}) if c == 200 else {}
+    def own_create(self, env=None):
+        """Add the job's own integration (QA CMDB ServiceNow / QA CMDB Halo): same instance and credential
+        profile as an existing integration of the tool, one suspended alert monitor, CMDB off.
+        Returns (service_id or None, message)."""
+        o = OWN[self.tool]
+        d = self.source(self._host(env.get(self.URL_KEY[self.tool][1])) if env else None)
         if not d:
-            return None, f"could not read {src[0].get('name')} (HTTP {c})"
+            return None, f"no {o['path']} integration in this account uses the instance our login reads - nothing to copy"
         body = {k: v for k, v in d.items() if k not in SNOW_DROP + ("type", "monitors", "alert_tags_id")}
-        for k in CMDB_KEYS + ("cmdb_service_id",):
+        for k in CMDB_KEYS + ("cmdb_service_id", "cmdb_add", "cmdb_suspended_config"):
             body.pop(k, None)
         # The server needs at least one alert monitor. Use a SUSPENDED one (it never alerts), and ticket
         # type None (is_incident_api 3): ServiceNow.java:261-269 builds a ticket URL only for 1 and 2.
@@ -74,10 +79,56 @@ class S247:
         sus.sort(key=lambda m: m.get("type") != "URL")
         if not sus:
             return None, "no suspended monitor to attach (the server needs one alert monitor; a suspended one never alerts)"
-        body.update({"name": SNOW_NAME, "is_incident_api": 3, "selection_type": 2, "monitors": [sus[0]["monitor_id"]]})
-        c, b = self.call("POST", "/integration/service_now", body)
+        body.update({"name": o["name"], "selection_type": 2, "monitors": [sus[0]["monitor_id"]]})
+        body.update(o["extra"])
+        c, b = self.call("POST", f"/integration/{o['path']}", body)
         sid = ((b or {}).get("data") or {}).get("service_id")
         return (str(sid) if sid else None), f"HTTP {c} {(b or {}).get('message', '')}"
+
+    # The checker can only read the instance our saved login is for (SNOW_URL / HALO_URL in .itsm.env).
+    URL_KEY = {"servicenow": ("instance_url", "SNOW_URL"), "halo": ("url", "HALO_URL")}
+
+    def _host(self, u):
+        return (u or "").split("//")[-1].split("/")[0].lower()
+
+    def own_instance_check(self, env, fix=False):
+        """Own integration must point at the instance our login reads. fix=True (Re-add full run): re-point it
+        to the instance + credential profile of another integration of this tool that uses that instance."""
+        key, ekey = self.URL_KEY[self.tool]
+        want = self._host(env.get(ekey))
+        d = self.sdpod()
+        have = self._host(d["details"].get(key))
+        if have == want:
+            return True, f"{d['name']} uses {have} - the instance our login reads"
+        if not fix:
+            return False, (f"{d['name']} sends to {have}, but our {self.tool} login ({ekey}) is for {want}: the CIs "
+                           f"could not be checked. Choose Re-add (full run) to point it at {want}.")
+        src = self.source(want)
+        if not src:
+            return False, f"no {self.tool} integration in this account uses {want} to copy the credential from"
+        det = dict(d["details"])
+        det[key], det["credential_profile_id"] = src[key], src["credential_profile_id"]
+        if "credential_type" in src:
+            det["credential_type"] = src["credential_type"]
+        c, m = self.put_details(det)
+        now_host = self._host((self.sdpod() or {}).get("details", {}).get(key))
+        return now_host == want, f"{d['name']} re-pointed {have} -> {now_host} (HTTP {c} {m})"
+
+    def source(self, host=None):
+        """Another integration of this tool (to copy instance + credential from), preferring `host`."""
+        o = OWN[self.tool]
+        key = self.URL_KEY[self.tool][0]
+        rows = []
+        for x in self.tool_services():
+            if x.get("name") == o["name"]:
+                continue
+            c, b = self.call("GET", f"/integration/{o['path']}/{x['service_id']}")
+            if c == 200 and b.get("data"):
+                rows.append(b["data"])
+        rows.sort(key=lambda d: self._host(d.get(key)) != (host or ""))
+        if host:
+            rows = [d for d in rows if self._host(d.get(key)) == host]
+        return rows[0] if rows else None
 
     def stored(self):
         d = (self.sdpod() or {}).get("details") or {}
@@ -92,12 +143,20 @@ class S247:
             c, r = self.call("PUT", f"/integration/sdpod/{d['service_id']}", body)
             return c, (r or {}).get("message")
         body = {k: v for k, v in det.items() if k not in SNOW_DROP}
-        c, r = self.call("PUT", f"/integration/service_now/{d['service_id']}", body)
+        if self.tool == "halo":
+            body = {k: v for k, v in body.items() if k not in HALO_NO_KEYS}
+        c, r = self.call("PUT", f"/integration/{OWN[self.tool]['path']}/{d['service_id']}", body)
         return c, (r or {}).get("message")
 
     def set_cmdb(self, cfg):
         """cfg: {"S":0|1|3,"D":0|1|3,"sv":state,"dv":state} or {"raw":{...}}; plus optional "extra"."""
         det = copy.deepcopy(self.sdpod()["details"])
+        if self.tool == "halo" and "raw" not in cfg:
+            # Halo step 1: only CMDB on; its deletion values (0/1/2) get their own rounds later
+            det["cmdb_integration"] = True
+            det.update(cfg.get("extra", {}))
+            code, msg = self.put_details(det)
+            return {"http": code, "message": msg, "stored": self.stored()}
         for k in ("action_on_suspension", "action_on_deletion", "ci_fields_on_suspension", "ci_fields_on_deletion"):
             det.pop(k, None)
         det["cmdb_integration"] = True
