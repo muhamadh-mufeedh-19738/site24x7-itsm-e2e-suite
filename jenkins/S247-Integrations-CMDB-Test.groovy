@@ -98,30 +98,74 @@ def cleanup(suite):
             n += 1
     print("Secrets removed from workspace: " + str(n) + " file(s)")
 
+TOOL_NAMES = {"sdpod": "ServiceDesk Plus Cloud (SDP OD)", "servicenow": "ServiceNow", "halo": "HaloITSM"}
+
 def cmdbreport(ws):
+    # One tool: its report is the page. Several tools: one summary page linking each tool report.
+    import json
     with open(os.path.join(ws, ".suite_start")) as f:
         t0 = float(f.read().strip())
     files = [p for p in glob.glob(os.path.join(ws, "suite", "accounts", "*", "reports", "cmdb_*.html"))
              if os.path.getmtime(p) >= t0]
     if not files:
         fail("run_cmdb.py did not write a report during this run", 1)
-    h = max(files, key=os.path.getmtime)
+    newest = {}
+    for p in sorted(files, key=os.path.getmtime):
+        name = os.path.basename(p)
+        tool = next((t for t in TOOL_NAMES if "_" + t in name), "sdpod")
+        newest[tool] = p
     out = os.path.join(ws, "suite-report")
     os.makedirs(out, exist_ok=True)
-    shutil.copyfile(h, os.path.join(out, "cmdb_report.html"))
-    j = h[:-5] + ".json"
-    if os.path.isfile(j):
-        shutil.copyfile(j, os.path.join(out, "cmdb_report.json"))
-    print("CMDB report: " + h)
+    tools = [t for t in TOOL_NAMES if t in newest]
+    if len(tools) == 1:
+        h = newest[tools[0]]
+        shutil.copyfile(h, os.path.join(out, "cmdb_report.html"))
+        if os.path.isfile(h[:-5] + ".json"):
+            shutil.copyfile(h[:-5] + ".json", os.path.join(out, "cmdb_report.json"))
+        print("CMDB report: " + h)
+        return
+    rows = ""
+    for t in tools:
+        h = newest[t]
+        shutil.copyfile(h, os.path.join(out, "cmdb_report_" + t + ".html"))
+        res, col = "Plan (not run)", "#5f6b7a"
+        if os.path.isfile(h[:-5] + ".json"):
+            shutil.copyfile(h[:-5] + ".json", os.path.join(out, "cmdb_report_" + t + ".json"))
+            R = json.load(open(h[:-5] + ".json"))
+            v = [c.get("verdict") for c in R.get("cases", [])]
+            b = R.get("blockers", [])
+            res = "PASS " + str(v.count("PASS")) + " / FAIL " + str(v.count("FAIL")) + " / BLOCKED " + str(v.count("BLOCKED"))
+            if not v and b:
+                res = "BLOCKED"
+            if b:
+                res = res + "<br><small>" + "<br>".join(x.replace("<", "&lt;") for x in b[:3]) + "</small>"
+            col = "#c62828" if "FAIL" in v else ("#a15c00" if (b or "BLOCKED" in v) else "#1a7f37")
+        rows += ("<tr><td><b>" + TOOL_NAMES[t] + "</b></td><td style='color:" + col + "'>" + res
+                 + "</td><td><a href='cmdb_report_" + t + ".html'>Open report</a></td></tr>")
+        print("CMDB report (" + t + "): " + h)
+    page = ("<!doctype html><meta charset='utf-8'><title>CMDB - all tools</title>"
+            "<style>body{font:14px -apple-system,Segoe UI,Arial;background:#f5f6f8;margin:0}"
+            ".w{max-width:1000px;margin:0 auto;padding:28px 18px}table{border-collapse:collapse;width:100%;background:#fff;"
+            "border:1px solid #e3e6ea;border-radius:10px}td,th{padding:12px 14px;border-bottom:1px solid #e3e6ea;text-align:left;"
+            "vertical-align:top}th{background:#fafbfc;color:#667080;font-size:12.5px}.b{background:#0b62c4;color:#fff;"
+            "border-radius:10px;padding:14px 18px;font-size:16px;font-weight:600;margin:12px 0}</style>"
+            "<div class=w><h1 style='font-size:22px;margin:0'>CMDB automation - all tools</h1>"
+            "<div class=b>One row per ITSM tool. Open a tool to see every case and its evidence.</div>"
+            "<table><tr><th>Tool</th><th>Result</th><th></th></tr>" + rows + "</table></div>")
+    with open(os.path.join(out, "cmdb_report.html"), "w") as f:
+        f.write(page)
 
 def verdicts(ws):
     import json
-    with open(os.path.join(ws, "suite-report", "cmdb_report.json")) as f:
-        R = json.load(f)
-    v = [c.get("verdict") for c in R.get("cases", [])]
-    print("PASS " + str(v.count("PASS")) + "  FAIL " + str(v.count("FAIL")) + "  BLOCKED " + str(v.count("BLOCKED"))
-          + "  blockers " + str(len(R.get("blockers", []))))
-    sys.exit(1 if ("FAIL" in v or "BLOCKED" in v or R.get("blockers")) else 0)
+    bad, total = False, ""
+    for p in sorted(glob.glob(os.path.join(ws, "suite-report", "cmdb_report*.json"))):
+        R = json.load(open(p))
+        v = [c.get("verdict") for c in R.get("cases", [])]
+        total += (os.path.basename(p) + ": PASS " + str(v.count("PASS")) + "  FAIL " + str(v.count("FAIL"))
+                  + "  BLOCKED " + str(v.count("BLOCKED")) + "  blockers " + str(len(R.get("blockers", []))) + NL)
+        bad = bad or "FAIL" in v or "BLOCKED" in v or bool(R.get("blockers"))
+    print(total)
+    sys.exit(1 if bad else 0)
 
 cmd, args = sys.argv[1], sys.argv[2:]
 {"extract": extract, "place": place, "logs": logs, "start": start,
@@ -134,7 +178,7 @@ pipeline {
     parameters {
         choice(name: 'ACCOUNT', choices: ['automation', 'tpt1', 'tpt'], description: 'Which Site24x7 account (its SDP OD details come from the Jenkins credentials S247_<ACCOUNT>_*).')
         choice(name: 'GRID', choices: ['integrations-qa', 'eum-dev', 's247integrations', 'pmclient'], description: 'Which grid. Nothing is deployed: the build already on the grid is tested.')
-        choice(name: 'TOOL', choices: ['ServiceDesk Plus Cloud (SDP OD)', 'ServiceNow'], description: 'Which ITSM tool CMDB to test. ServiceNow uses the job own integration QA CMDB ServiceNow (created by a Re-add full run, no tickets).')
+        choice(name: 'TOOL', choices: ['All 3 - SDP OD, ServiceNow, HaloITSM', 'ServiceDesk Plus Cloud (SDP OD)', 'ServiceNow', 'HaloITSM'], description: 'Which ITSM tool CMDB to test. All 3 runs them one after the other with one summary report. ServiceNow uses the job own integration QA CMDB ServiceNow (created by a Re-add full run, no tickets). HaloITSM checks are not built yet: it shows BLOCKED.')
         choice(name: 'INTEGRATION', choices: ['Test existing integration', 'Re-add integration (CMDB No then Yes)'], description: 'Test existing = the saved SDP OD integration as it is (CMDB must already be Yes). Re-add = switch CMDB to No, then Yes, then test (covers a new CMDB set-up).')
         choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - HTML report of all cases, runs nothing (1 min)', 'Full run - CHANGES the account (about 4.5 h)'], description: 'Dry run and Plan change nothing. Full run changes CMDB settings and creates CMDB AUTO test monitors.')
         string(name: 'TEST_NOTES', defaultValue: '', description: 'Why this run (shown on the build page)')
@@ -146,7 +190,7 @@ pipeline {
     }
 
     options {
-        timeout(time: 7, unit: 'HOURS')
+        timeout(time: 10, unit: 'HOURS')
     }
 
     stages {
@@ -165,13 +209,14 @@ pipeline {
                     }
                     env.CMDB_FLAG = params.MODE.startsWith('Dry') ? '--check' : (params.MODE.startsWith('Full') ? '--run' : '')
                     env.CMDB_SETUP = params.INTEGRATION.startsWith('Re-add') ? 'readd' : 'existing'
-                    env.CMDB_TOOL = params.TOOL.startsWith('ServiceNow') ? 'servicenow' : 'sdpod'
+                    env.CMDB_TOOLS = params.TOOL.startsWith('All') ? 'sdpod servicenow halo' :
+                                     (params.TOOL.startsWith('ServiceNow') ? 'servicenow' : (params.TOOL.startsWith('Halo') ? 'halo' : 'sdpod'))
                     String m = params.MODE.startsWith('Dry') ? 'dry run' : (params.MODE.startsWith('Full') ? 'FULL' : 'plan')
                     echo "CMDB TEST (${m}) on ${params.GRID} (${url}), account ${params.ACCOUNT}"
                     echo "  tool        : ${params.TOOL}"
                     echo "  integration : ${params.INTEGRATION}"
                     echo "  notes : ${params.TEST_NOTES ?: '-'}"
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${env.CMDB_TOOL} | ${m} | ${env.CMDB_SETUP}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${params.TOOL.startsWith('All') ? 'all 3' : env.CMDB_TOOLS} | ${m} | ${env.CMDB_SETUP}"
                 }
             }
         }
@@ -210,7 +255,7 @@ pipeline {
 
                     // 2) Plan: no login, no secrets needed. Writes the plan as an HTML report.
                     if (env.CMDB_FLAG == '') {
-                        sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$CMDB_TOOL" --setup "$CMDB_SETUP" < /dev/null'
+                        sh 'set +x; cd "$WORKSPACE/suite" && for t in $CMDB_TOOLS; do python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$t" --setup "$CMDB_SETUP" < /dev/null || true; done'
                         sh 'set +x; python3 "$WORKSPACE/suite_tools.py" cmdbreport "$WORKSPACE"'
                         publishHTML(target: [
                             allowMissing         : false,
@@ -260,8 +305,14 @@ pipeline {
                                     echo "--- Site24x7 login (read-only) ---"
                                     python3 itsm.py --grid "$GRID" --account "$ACCOUNT" --login-only < /dev/null || exit 2
 
-                                    echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --tool $CMDB_TOOL --setup $CMDB_SETUP $CMDB_FLAG ---"
-                                    python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$CMDB_TOOL" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null
+                                    worst=0
+                                    for t in $CMDB_TOOLS; do
+                                        echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --tool $t --setup $CMDB_SETUP $CMDB_FLAG ---"
+                                        python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --tool "$t" --setup "$CMDB_SETUP" $CMDB_FLAG < /dev/null
+                                        r=$?
+                                        if [ $r -gt $worst ]; then worst=$r; fi
+                                    done
+                                    exit $worst
                                 ''')
                             }
                         }

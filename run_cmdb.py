@@ -42,8 +42,9 @@ LOG_GRID = {"integrations-qa": "s247integrations-qa", "coreweb": "coreweb", "eum
             "s247integrations": "s247_integrations"}
 PARTS = ["preflight", "sync", "existing", "edits", "follow", "settings", "refuse", "rounds", "final"]
 # ServiceNow step 1: its suspend / delete rounds (4 options incl. Change status) come in step 2
-PARTS_BY_TOOL = {"sdpod": PARTS, "servicenow": ["preflight", "sync", "existing", "edits"]}
-TOOL_NAMES = {"sdpod": "ServiceDesk Plus Cloud (SDP OD)", "servicenow": "ServiceNow"}
+PARTS_BY_TOOL = {"sdpod": PARTS, "servicenow": ["preflight", "sync", "existing", "edits"], "halo": []}
+TOOL_NAMES = {"sdpod": "ServiceDesk Plus Cloud (SDP OD)", "servicenow": "ServiceNow", "halo": "HaloITSM"}
+NOT_BUILT = {"halo": "HaloITSM CMDB (asset) checks are not built yet - next after ServiceNow. Nothing was run for HaloITSM."}
 WEB = ["scikit-learn.org", "pytorch.org", "tensorflow.org", "keras.io", "huggingface.co", "opencv.org", "seaborn.pydata.org",
        "plotly.com", "bokeh.org", "dask.org", "ray.io", "airflow.apache.org", "superset.apache.org", "flink.apache.org",
        "hive.apache.org", "hbase.apache.org", "zookeeper.apache.org", "couchdb.apache.org", "solr.apache.org",
@@ -655,7 +656,7 @@ def write_html(R, path):
 <style>body{{font:14px/1.5 -apple-system,Segoe UI,Arial;margin:24px;color:#121212}}table{{border-collapse:collapse;width:100%}}
 td,th{{border-bottom:1px solid #ddd;padding:6px 8px;vertical-align:top;text-align:left}}th{{border-bottom:2px solid #121212}}
 code{{font-size:12px;background:#f1f4f6;padding:1px 4px;word-break:break-all}}</style>
-<h1>CMDB automation — {E(R['account'])} on {E(R['grid'])}</h1>
+<h1>CMDB automation — {E(TOOL_NAMES.get(R.get("tool", "sdpod"), ""))} — {E(R['account'])} on {E(R['grid'])}</h1>
 <p>Started {E(R['started'])} · <b style="color:#1d7a46">PASS {tot['PASS']}</b> · <b style="color:#c0392b">FAIL {tot['FAIL']}</b>
  · <b style="color:#9a6200">BLOCKED {tot['BLOCKED']}</b></p>
 <p>Integration: <b>{E({"readd": "Re-add (CMDB No -> Yes, then test)", "existing": "Test existing (as saved)"}.get(R.get("setup"), "-"))}</b>
@@ -873,10 +874,25 @@ def check(a):
     sys.exit(0 if ok else 2)
 
 
+def not_built(a):
+    """A tool whose checks are not written yet: say so in a report (BLOCKED), never skip silently."""
+    d = os.path.join(HERE, "accounts", a.account, "reports")
+    os.makedirs(d, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M")
+    R = {"account": a.account, "grid": a.grid, "tool": a.tool, "setup": a.setup, "started": time.strftime("%d %b %Y %H:%M:%S"),
+         "blockers": [NOT_BUILT[a.tool]], "cases": [], "monitors": {}, "preflight": {}}
+    out = os.path.join(d, f"cmdb_{stamp}_{a.tool}" + ("" if (a.run or a.check) else "_plan"))
+    json.dump(R, open(out + ".json", "w"), indent=1)
+    write_html(R, out + ".html")
+    log("BLOCKED:", NOT_BUILT[a.tool])
+    print("REPORT", out + ".html")
+    sys.exit(2)
+
+
 def main():
     ap = argparse.ArgumentParser(description="CMDB automation (SDP OD, ServiceNow)")
     ap.add_argument("--account", required=True)
-    ap.add_argument("--tool", choices=["sdpod", "servicenow"], default="sdpod", help="which ITSM tool's CMDB to test")
+    ap.add_argument("--tool", choices=["sdpod", "servicenow", "halo"], default="sdpod", help="which ITSM tool's CMDB to test")
     ap.add_argument("--grid", default="integrations-qa")
     ap.add_argument("--run", action="store_true", help="really run (default: plan only)")
     ap.add_argument("--only", type=lambda s: [x.strip() for x in s.split(",") if x.strip()], help="parts, e.g. settings,refuse")
@@ -887,6 +903,8 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="dry run: read-only checks (login, local logs, SDP CMDB access, settings); changes nothing")
     a = ap.parse_args()
+    if a.tool in NOT_BUILT:
+        not_built(a)
     if a.check:
         check(a)
         return
