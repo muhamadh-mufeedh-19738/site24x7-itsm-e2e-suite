@@ -13,6 +13,7 @@ Page layout (short on purpose):
   4. Every case, folded per integration (click to open)
 """
 import html
+import re
 import json
 import os
 import shutil
@@ -81,19 +82,29 @@ def main():
 
     # ---- one row per integration
     summ = []
+    tickets_all = 0
     for i in integs:
         mine = [r for r in rows if r["integ"] == i]
         a = [r for r in mine if r["id"].startswith("A-")]
         b = [r for r in mine if r["id"].startswith("B-")]
-        sh = [r for r in mine if r["id"] in sheet_ids]
-        sp = sum(1 for r in sh if r["status"] in ("PASS", "INFO"))
-        cr = [r for r in mine if r["id"] in code_ids]
-        cp = sum(1 for r in cr if r["status"] in ("PASS", "INFO"))
+        tp = sum(1 for r in mine if r["status"] in ("PASS", "INFO"))
+        # tickets checked: every ticket a case looked at, plus the value-sweep tickets (A-07)
+        tk = {t for r in mine for t in r.get("tickets", [])}
+        sweep = 0
+        for r in mine:
+            if r["id"] == "A-07":
+                for d in r["details"]:
+                    m = re.search(r"\] (\d+) tickets \(", d)
+                    if m:
+                        sweep += int(m.group(1))
+        n_tk = len(tk) + sweep
+        tickets_all += n_tk
         summ.append(
             f"<tr><td><b>{e(LABEL[i])}</b><div class='s'>{e((meta.get('integration_names') or {}).get(i, ''))}</div></td>"
+            f"<td>{chip(worst(mine)) if mine else '-'}</td>"
             f"<td>{chip(worst(a)) if a else '-'}</td><td>{chip(worst(b)) if b else '-'}</td>"
-            f"<td>{chip(worst(sh)) if sh else '-'} <span class='s'>{sp} of {len(sh)} pass</span></td>"
-            f"<td>{chip(worst(cr)) if cr else '-'} <span class='s'>{cp} of {len(cr)} pass</span></td></tr>")
+            f"<td><b>{tp} of {len(mine)}</b> <span class='s'>pass</span></td>"
+            f"<td>{n_tk}</td></tr>")
 
     # ---- issues, merged across integrations
     groups = {}
@@ -173,8 +184,9 @@ td.id{{white-space:nowrap;font-weight:600}}
 <div class="v {vc}">{e(verdict)}</div>
 {('<div class="v warn">New integration(s) with Notification Template support found, NOT covered by this pipeline yet: '
   + e(', '.join(meta.get('uncovered'))) + '</div>') if meta.get('uncovered') else ''}
-<div class="wrap"><table><tr><th>Integration</th><th>New template</th><th>Existing template</th><th>Sheet cases</th><th>Code review</th></tr>
+<div class="wrap"><table><tr><th>Integration</th><th>Overall</th><th>New template (A-)</th><th>Existing template (B-)</th><th>Total test cases</th><th>Tickets checked</th></tr>
 {''.join(summ)}</table></div>
+<div class="s">Overall = worst result of every case for that tool. Total test cases = every case run for that tool in this {e(meta.get('level'))} run ({passed} of {total} pass in all): new template, existing template, QA sheet cases and extra checks from the product code. Tickets checked = tickets / events opened in the tool and compared ({tickets_all} in all), including the value sweep through the Test button.</div>
 <h2>Needs a look</h2>
 <div class="wrap"><table><tr><th>Result</th><th>Case</th><th>What is checked</th><th>What was seen</th></tr>
 {new_rows or "<tr><td colspan=4>Nothing - every case passed.</td></tr>"}</table></div>
