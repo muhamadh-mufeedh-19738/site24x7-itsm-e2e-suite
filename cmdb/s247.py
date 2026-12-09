@@ -1,0 +1,177 @@
+"""
+s247.py - Site24x7 calls for the CMDB tests, using the suite's saved session.
+"""
+import copy
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SUITE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, SUITE)
+import integration_setup as I  # noqa: E402
+import stage3_verify as S3  # noqa: E402
+
+CMDB_KEYS = ("cmdb_integration", "cmdb_selection_type", "monitor_types", "action_on_suspension",
+             "action_on_deletion", "ci_fields_on_suspension", "ci_fields_on_deletion", "associate_ci_id")
+
+
+class S247:
+    def __init__(self, account, grid_name):
+        self.account, self.grid_name = account, grid_name
+        self.dir, self.grid, ck, cs = I.account_ctx(account, grid_name)
+        self.api = I.Api(self.grid, ck, cs)
+
+    def call(self, method, path, body=None):
+        if path.startswith("/app/api"):
+            path = path[len("/app/api"):]
+        return self.api.call(method, path, body)
+
+    # ---------------- SDP OD integration ----------------
+    def sdpod(self):
+        c, b = self.call("GET", "/integration/sdpod")
+        return (b.get("data") or {}) if c == 200 else None
+
+    def stored(self):
+        d = (self.sdpod() or {}).get("details") or {}
+        return {k: d.get(k, "<absent>") for k in CMDB_KEYS}
+
+    def put_details(self, det):
+        d = self.sdpod()
+        body = {k: v for k, v in d.items() if k not in ("details", "service_id")}
+        body["type"] = 4
+        body["details"] = det
+        c, r = self.call("PUT", f"/integration/sdpod/{d['service_id']}", body)
+        return c, (r or {}).get("message")
+
+    def set_cmdb(self, cfg):
+        """cfg: {"S":0|1|3,"D":0|1|3,"sv":state,"dv":state} or {"raw":{...}}; plus optional "extra"."""
+        det = copy.deepcopy(self.sdpod()["details"])
+        for k in ("action_on_suspension", "action_on_deletion", "ci_fields_on_suspension", "ci_fields_on_deletion"):
+            det.pop(k, None)
+        det["cmdb_integration"] = True
+        if "raw" in cfg:
+            det.update(cfg["raw"])
+        else:
+            det["action_on_suspension"], det["action_on_deletion"] = cfg["S"], cfg["D"]
+            if cfg["S"] == 3:
+                det["ci_fields_on_suspension"] = [{"name": "state", "value": cfg["sv"]}]
+            if cfg["D"] == 3:
+                det["ci_fields_on_deletion"] = [{"name": "state", "value": cfg["dv"]}]
+        det.update(cfg.get("extra", {}))
+        code, msg = self.put_details(det)
+        return {"http": code, "message": msg, "stored": self.stored()}
+
+    # ---------------- monitors ----------------
+    def defaults(self):
+        """Profiles new test monitors are created with (first usable of each)."""
+        out = {}
+        for key, path, idf, namef in (("location_profile_id", "/location_profiles", "profile_id", "profile_name"),
+                                      ("notification_profile_id", "/notification_profiles", "profile_id", "profile_name"),
+                                      ("user_group_ids", "/user_groups", "user_group_id", "display_name")):
+            c, b = self.call("GET", path)
+            rows = [r for r in ((b.get("data") or []) if c == 200 else []) if r.get(idf)]
+            # only a profile named "Default ..." - never a test profile from other suites
+            pick = next((r for r in rows if (r.get(namef) or "").lower().startswith("default")), None)
+            if key == "location_profile_id" and not pick:  # location profiles are named after regions
+                pick = next((r for r in rows if r.get(namef) in ("India", "Asia Pacific")), rows[0] if rows else None)
+            if key == "user_group_ids" and not pick and rows:
+                pick = rows[0]
+            if pick:
+                out[key] = [pick[idf]] if key == "user_group_ids" else pick[idf]
+        c, b = self.call("GET", "/threshold_profiles")
+        th = {}
+        for r in (b.get("data") or []) if c == 200 else []:
+            t = r.get("type")
+            nm = (r.get("profile_name") or "").lower()
+            # only a profile whose name starts with "Default" (e.g. never the 3 ms "Response Time" one)
+            if t in ("URL", "PING", "PORT") and nm.startswith("default") and t not in th:
+                th[t] = r.get("profile_id")
+        out["thresholds"] = th
+        return out
+
+    def create(self, kind, name, host, base):
+        b = {"display_name": name, "type": kind, "check_frequency": "15", "timeout": 10,
+             "location_profile_id": base.get("location_profile_id"),
+             "notification_profile_id": base.get("notification_profile_id"),
+             "user_group_ids": base.get("user_group_ids"),
+             "threshold_profile_id": base["thresholds"].get(kind)}
+        b = {k: v for k, v in b.items() if v is not None}  # missing profile -> account default
+        if kind == "URL":
+            b.update(website=f"https://{host}", http_method="G", use_ipv6=False, follow_redirect=True, ip_type=0)
+        elif kind == "PING":
+            b.update(host_name=host, use_ipv6=False)
+        elif kind == "PORT":
+            b.update(host_name=host, port=443, use_ssl=False, ip_type=0)
+        c, r = self.call("POST", "/monitors", b)
+        if c not in (200, 201):
+            return None, f"HTTP {c} {r.get('message')}"
+        return r["data"]["monitor_id"], None
+
+    def monitor(self, mid):
+        c, r = self.call("GET", f"/monitors/{mid}")
+        return (r.get("data") or {}) if c == 200 else None
+
+    def edit(self, mid, **changes):
+        cur = self.monitor(mid)
+        if cur is None:
+            return 404, "monitor not found"
+        body = {k: v for k, v in cur.items() if k not in ("monitor_id", "state", "created_time")}
+        body.update(changes)
+        c, r = self.call("PUT", f"/monitors/{mid}", body)
+        return c, r.get("message")
+
+    def action(self, verb, mid):
+        if verb == "suspend":
+            c, r = self.call("PUT", f"/monitors/suspend/{mid}")
+        elif verb == "activate":
+            c, r = self.call("PUT", f"/monitors/activate/{mid}")
+        elif verb == "delete":
+            c, r = self.call("DELETE", f"/monitors/{mid}")
+        else:
+            raise ValueError(verb)
+        return c, r.get("message")
+
+    def bulk(self, verb, kind, mids):
+        t = {"bulk_activate": 6, "bulk_suspend": 7, "bulk_delete": 8}[verb]
+        c, r = self.call("PUT", "/monitors/bulk_action", {"bulk_action_type": t, "type": kind, "monitors": mids})
+        return c, r.get("message")
+
+    def tag(self, name, value):
+        """Create (or reuse) a tag; returns tag_id."""
+        c, b = self.call("GET", "/tags")
+        for t in (b.get("data") or []) if c == 200 else []:
+            if t.get("tag_name") == name and str(t.get("tag_value")) == str(value):
+                return t["tag_id"]
+        c, b = self.call("POST", "/tags", {"tag_name": name, "tag_value": value, "tag_color": "#3d8adb"})
+        return (b.get("data") or {}).get("tag_id") if c in (200, 201) else None
+
+    # ---------------- app logs (CMDB_SYNC summary) ----------------
+    def cmdb_applog(self, t_from, t_to):
+        hours = max(1, int((time.time() - t_from) / 3600) + 1)
+        url = S3.build_url(self.grid, hours, 'logtype="s247integrationlog" and requesttype="CMDB_SYNC"')
+        try:
+            req = urllib.request.Request(url, headers=self.api.h)
+            with urllib.request.urlopen(req, context=self.api.ctx, timeout=60) as r:
+                docs = (json.load(r).get("data") or {}).get("docs") or []
+        except urllib.error.HTTPError as e:
+            return {"error": f"HTTP {e.code}"}
+        out = []
+        for d in docs:
+            ts = int(d.get("_zl_timestamp") or 0) / 1000
+            if t_from <= ts <= t_to + 60:
+                out.append({"time": time.strftime("%H:%M:%S", time.localtime(ts)), "message": d.get("message"),
+                            "integration": d.get("integrationname"), "account": d.get("accountid")})
+        return {"entries": out}
+
+    def account_id(self):
+        """The id CMDB logs use as user= (accountid in the integration app log, else id prefix)."""
+        r = self.cmdb_applog(time.time() - 30 * 86400, time.time())
+        for e in r.get("entries") or []:
+            if e.get("account"):
+                return str(e["account"])
+        c, b = self.call("GET", "/users")
+        rows = (b.get("data") or []) if c == 200 else []
+        return rows[0]["user_id"][:8] if rows else None

@@ -1,0 +1,268 @@
+// =====================================================================
+// S247 Integrations - CMDB TEST job (ServiceDesk Plus Cloud first)
+// Runs run_cmdb.py from the suite on what is ALREADY on the grid (no deploy).
+//   Dry run = read-only checks: Site24x7 login, local logs, SDP CMDB access,
+//             current CMDB settings. Nothing is changed on any account.
+//   Plan    = only lists the cases a full run would do. Nothing is changed.
+// A full run (changes settings + creates test monitors) is NOT offered here
+// yet: it is added only after the dry run is green and the user agrees.
+// Same accounts, grids and Jenkins credentials as the other S247 jobs.
+// Extra credential: S247_ZLOGS_SESSION (local-logs session, uploaded by
+// jenkins_secrets.py from .zlogs_session.env). Without it logs = BLOCKED.
+// =====================================================================
+
+import groovy.transform.Field
+
+@Field Map GRIDS = [
+    'integrations-qa' : 'https://integrations-qa.localsite24x7.com',
+    'eum-dev'         : 'https://eum-dev.localsite24x7.com',
+    's247integrations': 'https://s247integrations.localsite24x7.com',
+    'pmclient'        : 'https://pmclient.localsite24x7.com',
+]
+
+// Small Python helper. This server blocks some Linux commands for Jenkins
+// (rm is "Permission denied", git is missing), so file jobs are done in Python.
+@Field String SUITE_TOOLS_PY = '''
+import sys, os, shutil, tarfile, glob, time
+
+NL = chr(10)
+
+def fail(msg, code=2):
+    print("ERROR: " + msg)
+    sys.exit(code)
+
+def extract(tar_path, dest):
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.makedirs(dest)
+    with tarfile.open(tar_path) as t:
+        for m in t.getmembers():
+            parts = m.name.split("/", 1)
+            if len(parts) < 2 or not parts[1] or m.issym() or m.islnk():
+                continue
+            m.name = parts[1]
+            if hasattr(tarfile, "data_filter"):
+                t.extract(m, dest, filter="data")
+            else:
+                t.extract(m, dest)
+    os.remove(tar_path)
+    if not os.path.isfile(os.path.join(dest, "run_cmdb.py")):
+        fail("run_cmdb.py was not found in the code downloaded from GitHub")
+    print("Suite code downloaded OK")
+
+def place(acct, acc_env, itsm_env, token_env):
+    d = os.path.join("accounts", acct)
+    if not os.path.isdir(d):
+        fail("accounts/" + acct + " is not in the GitHub repo")
+    tok = os.path.abspath(".token." + acct + ".env")
+    itsm = os.path.join(d, ".itsm.env")
+    acc = os.path.join(d, "account.env")
+    shutil.copyfile(token_env, tok)
+    shutil.copyfile(itsm_env, itsm)
+    shutil.copyfile(acc_env, acc)
+    with open(acc, "a") as f:
+        f.write(NL + 'export S247_TOKEN_SCRIPT="' + os.path.abspath("get_token.sh") + '"' + NL)
+        f.write('export TOKEN_ENV_FILE="' + tok + '"' + NL)
+    for p in (tok, itsm, acc):
+        os.chmod(p, 0o600)
+    if os.path.isfile("get_token.sh"):
+        os.chmod("get_token.sh", 0o755)
+    print("Secrets for " + acct + " placed (workspace only, deleted after the run)")
+
+def logs(src):
+    if not src or not os.path.isfile(src):
+        print("No local-logs session on Jenkins (credential S247_ZLOGS_SESSION) - logs will show BLOCKED")
+        return
+    shutil.copyfile(src, ".zlogs_session.env")
+    os.chmod(".zlogs_session.env", 0o600)
+    print("Local-logs session placed (workspace only, deleted after the run)")
+
+def start(ws):
+    out = os.path.join(ws, "suite-report")
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    with open(os.path.join(ws, ".suite_start"), "w") as f:
+        f.write(str(time.time()))
+
+def cleanup(suite):
+    n = 0
+    for pat in (".token.*.env", ".zlogs_session.env", "accounts/*/.itsm.env", "accounts/*/account.env",
+                "accounts/*/.session*.env", "accounts/*/cmdb_backup_*.json"):
+        for p in glob.glob(os.path.join(suite, pat)):
+            os.remove(p)
+            n += 1
+    print("Secrets removed from workspace: " + str(n) + " file(s)")
+
+def cmdbreport(ws):
+    with open(os.path.join(ws, ".suite_start")) as f:
+        t0 = float(f.read().strip())
+    files = [p for p in glob.glob(os.path.join(ws, "suite", "accounts", "*", "reports", "cmdb_*.html"))
+             if os.path.getmtime(p) >= t0]
+    if not files:
+        fail("run_cmdb.py did not write a report during this run", 1)
+    h = max(files, key=os.path.getmtime)
+    out = os.path.join(ws, "suite-report")
+    os.makedirs(out, exist_ok=True)
+    shutil.copyfile(h, os.path.join(out, "cmdb_report.html"))
+    j = h[:-5] + ".json"
+    if os.path.isfile(j):
+        shutil.copyfile(j, os.path.join(out, "cmdb_report.json"))
+    print("CMDB report: " + h)
+
+cmd, args = sys.argv[1], sys.argv[2:]
+{"extract": extract, "place": place, "logs": logs, "start": start,
+ "cleanup": cleanup, "cmdbreport": cmdbreport}[cmd](*args)
+'''
+
+pipeline {
+    agent { label 'built-in' }
+
+    parameters {
+        choice(name: 'ACCOUNT', choices: ['automation', 'tpt1', 'tpt'], description: 'Which Site24x7 account (its SDP OD details come from the Jenkins credentials S247_<ACCOUNT>_*).')
+        choice(name: 'GRID', choices: ['integrations-qa', 'eum-dev', 's247integrations', 'pmclient'], description: 'Which grid. Nothing is deployed: the build already on the grid is tested.')
+        choice(name: 'MODE', choices: ['Dry run - read-only checks (about 3 min)', 'Plan - list the cases only (1 min)'], description: 'Neither mode changes anything on the account, the SDP portal or the CIs.')
+        string(name: 'TEST_NOTES', defaultValue: '', description: 'Why this run (shown on the build page)')
+    }
+
+    environment {
+        SUITE_REPO   = 'https://github.com/muhamadh-mufeedh-19738/site24x7-itsm-e2e-suite.git'
+        SUITE_BRANCH = 'main'
+    }
+
+    options {
+        timeout(time: 1, unit: 'HOURS')
+    }
+
+    stages {
+        stage('1. Check inputs') {
+            steps {
+                script {
+                    if (params.MODE == null) {
+                        error('The boxes are not loaded yet (happens once after the job is created or updated). Click "Build with Parameters" again.')
+                    }
+                    String url = GRIDS[params.GRID ?: '']
+                    if (url == null) {
+                        error("GRID '${params.GRID}' is not known. Known grids: ${GRIDS.keySet().join(', ')}.")
+                    }
+                    env.CMDB_FLAG = params.MODE.startsWith('Dry') ? '--check' : ''
+                    String m = params.MODE.startsWith('Dry') ? 'dry run' : 'plan'
+                    echo "CMDB TEST (${m}) on ${params.GRID} (${url}), account ${params.ACCOUNT}"
+                    echo "  notes : ${params.TEST_NOTES ?: '-'}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ACCOUNT} | ${m}"
+                }
+            }
+        }
+
+        stage('2. Run CMDB test (on Jenkins server)') {
+            tools { nodejs 'NodeJS-22' }
+            options {
+                lock(resource: "account-${params.ACCOUNT}")
+            }
+            environment {
+                PLAYWRIGHT_BROWSERS_PATH = '/var/lib/jenkins/pw-browsers'
+                S247_BROWSER_CHANNEL     = 'chromium'
+                S247_HISTORY_DIR         = '/var/lib/jenkins/.s247-history'
+            }
+            steps {
+                script {
+                    writeFile file: 'suite_tools.py', text: SUITE_TOOLS_PY
+
+                    // 1) Latest suite code from GitHub
+                    String ghRepo = env.SUITE_REPO.replaceFirst('^https://github.com/', '').replaceFirst('[.]git$', '')
+                    withEnv(["GH_REPO=${ghRepo}"]) {
+                        withCredentials([usernamePassword(credentialsId: 'GITHUB_SUITE', usernameVariable: 'GH_USER', passwordVariable: 'GH_TOKEN')]) {
+                            sh '''
+                                set +x
+                                echo "--- Downloading suite code: $GH_REPO (branch $SUITE_BRANCH) ---"
+                                code=$(curl -sL -w "%{http_code}" -o "$WORKSPACE/suite.tar.gz" -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GH_REPO/tarball/$SUITE_BRANCH")
+                                if [ "$code" != "200" ]; then
+                                    echo "ERROR: GitHub download failed (HTTP $code). 401/404 = GITHUB_SUITE token is wrong, expired, or has no access to this repo."
+                                    exit 1
+                                fi
+                            '''
+                        }
+                    }
+                    sh 'set +x; python3 "$WORKSPACE/suite_tools.py" extract "$WORKSPACE/suite.tar.gz" "$WORKSPACE/suite"'
+                    sh 'set +x; python3 "$WORKSPACE/suite_tools.py" start "$WORKSPACE"'
+
+                    // 2) Plan: no login, no secrets needed
+                    if (env.CMDB_FLAG == '') {
+                        sh 'set +x; cd "$WORKSPACE/suite" && python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" < /dev/null'
+                        echo 'PLAN ONLY: nothing was changed.'
+                        return
+                    }
+
+                    // 3) Dry run: account secrets + local-logs session, login, read-only checks
+                    String A = params.ACCOUNT.toUpperCase()
+                    def creds = [
+                        file(credentialsId: "S247_${A}_ACCOUNT_ENV", variable: 'ACC_ENV'),
+                        file(credentialsId: "S247_${A}_ITSM_ENV",    variable: 'ITSM_ENV'),
+                        file(credentialsId: "S247_${A}_TOKEN_ENV",   variable: 'TOKEN_ENV')
+                    ]
+                    int rc = 2
+                    try {
+                        // Logs session is optional: without it the report says BLOCKED for logs
+                        String zl = ''
+                        try {
+                            withCredentials([file(credentialsId: 'S247_ZLOGS_SESSION', variable: 'ZL')]) {
+                                sh 'set +x; cp "$ZL" "$WORKSPACE/.zl_tmp" && chmod 600 "$WORKSPACE/.zl_tmp"'
+                                zl = "${env.WORKSPACE}/.zl_tmp"
+                            }
+                        } catch (e) {
+                            echo "No Jenkins credential S247_ZLOGS_SESSION yet: local logs will be BLOCKED."
+                        }
+                        withEnv(["ZL_FILE=${zl}"]) {
+                            withCredentials(creds) {
+                                rc = sh(returnStatus: true, script: '''
+                                    set +x
+                                    cd "$WORKSPACE/suite" || exit 2
+                                    python3 "$WORKSPACE/suite_tools.py" place "$ACCOUNT" "$ACC_ENV" "$ITSM_ENV" "$TOKEN_ENV" || exit 2
+                                    python3 "$WORKSPACE/suite_tools.py" logs "$ZL_FILE"
+
+                                    echo "--- Installing Playwright + Chromium (cached after first run) ---"
+                                    npm install --no-audit --no-fund --no-save playwright > /dev/null || exit 2
+                                    npx playwright install chromium || exit 2
+
+                                    echo "--- Site24x7 login (read-only) ---"
+                                    python3 itsm.py --grid "$GRID" --account "$ACCOUNT" --login-only < /dev/null || exit 2
+
+                                    echo "--- Running: python3 run_cmdb.py --account $ACCOUNT --grid $GRID --check ---"
+                                    python3 run_cmdb.py --account "$ACCOUNT" --grid "$GRID" --check < /dev/null
+                                ''')
+                            }
+                        }
+                    } catch (e) {
+                        if (!String.valueOf(e.message).toLowerCase().contains('credentials')) { throw e }
+                        error("COULD NOT LOAD SECRETS for account '${params.ACCOUNT}': ${e.message}")
+                    } finally {
+                        sh 'set +x; python3 "$WORKSPACE/suite_tools.py" cleanup "$WORKSPACE/suite" || echo "WARNING: could not clean secrets"; python3 -c "import os; p=os.path.join(os.environ[\'WORKSPACE\'], \'.zl_tmp\'); os.path.isfile(p) and os.remove(p)"'
+                    }
+                    echo "Dry run finished with exit code ${rc}  (0 = all checks OK, 2 = blocked)"
+
+                    // 4) Publish THIS run's report
+                    int found = sh(returnStatus: true, script: 'set +x; python3 "$WORKSPACE/suite_tools.py" cmdbreport "$WORKSPACE"')
+                    if (found == 0) {
+                        publishHTML(target: [
+                            allowMissing         : false,
+                            alwaysLinkToLastBuild: true,
+                            keepAll              : true,
+                            reportDir            : 'suite-report',
+                            reportFiles          : 'cmdb_report.html',
+                            reportName           : 'CMDB Report'
+                        ])
+                        archiveArtifacts artifacts: 'suite-report/**', allowEmptyArchive: false
+                        if (params.TEST_NOTES) { currentBuild.description = params.TEST_NOTES }
+                    }
+                    if (rc == 0 && found == 0) {
+                        echo "DRY RUN OK for '${params.ACCOUNT}'. Open 'CMDB Report' on the left. Nothing was changed."
+                    } else if (found != 0) {
+                        error("NO CMDB REPORT (exit code ${rc}). Read the output above for the reason.")
+                    } else {
+                        unstable("DRY RUN BLOCKED for '${params.ACCOUNT}'. Open 'CMDB Report': the blockers are listed at the top. Nothing was changed.")
+                    }
+                }
+            }
+        }
+    }
+}

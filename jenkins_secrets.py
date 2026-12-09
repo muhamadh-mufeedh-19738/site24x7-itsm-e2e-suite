@@ -56,6 +56,9 @@ def files_for(acct):
     ]
 
 
+SHARED = [("S247_ZLOGS_SESSION", os.path.join(HERE, ".zlogs_session.env"))]
+
+
 def fingerprint(path):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -81,6 +84,10 @@ def pending():
         for cred, path in files_for(acct):
             if os.path.isfile(path) and state.get(cred) != fingerprint(path):
                 out.append((cred, path, fingerprint(path)))
+    # Shared (not per account): local-logs session for the CMDB job (zlogs_from_curl.py)
+    for cred, path in SHARED:
+        if os.path.isfile(path) and state.get(cred) != fingerprint(path):
+            out.append((cred, path, fingerprint(path)))
     return out
 
 
