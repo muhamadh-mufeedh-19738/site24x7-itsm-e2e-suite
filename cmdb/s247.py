@@ -67,7 +67,14 @@ class S247:
         body = {k: v for k, v in d.items() if k not in SNOW_DROP + ("type", "monitors", "alert_tags_id")}
         for k in CMDB_KEYS + ("cmdb_service_id",):
             body.pop(k, None)
-        body.update({"name": SNOW_NAME, "is_incident_api": 3, "selection_type": 2, "monitors": []})
+        # The server needs at least one alert monitor. Use a SUSPENDED one (it never alerts), and ticket
+        # type None (is_incident_api 3): ServiceNow.java:261-269 builds a ticket URL only for 1 and 2.
+        c, b = self.call("GET", "/monitors")
+        sus = [m for m in (b.get("data") or []) if m.get("state") == 5] if c == 200 else []
+        sus.sort(key=lambda m: m.get("type") != "URL")
+        if not sus:
+            return None, "no suspended monitor to attach (the server needs one alert monitor; a suspended one never alerts)"
+        body.update({"name": SNOW_NAME, "is_incident_api": 3, "selection_type": 2, "monitors": [sus[0]["monitor_id"]]})
         c, b = self.call("POST", "/integration/service_now", body)
         sid = ((b or {}).get("data") or {}).get("service_id")
         return (str(sid) if sid else None), f"HTTP {c} {(b or {}).get('message', '')}"

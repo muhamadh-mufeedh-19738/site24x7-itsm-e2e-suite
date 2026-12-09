@@ -926,7 +926,7 @@ def main():
         log("BLOCKED - see blockers; settings/refuse parts can still run with --only settings,refuse")
         r.save()
         print("REPORT", r.out.replace(".json", ".html"))
-        return
+        sys.exit(2)
     if a.setup == "readd":
         log("=== part readd (CMDB No -> Yes)")
         try:
