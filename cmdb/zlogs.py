@@ -144,8 +144,23 @@ def cmdb_lines(uid_prefix, grid, t_from, t_to):
 
 
 def task_started(lines, task):
-    """task: CMDBNotifierTask (1066) / CMDBDeletionTask (1067) / CMDBAdditionTask (1068)."""
-    return [x for x in lines if f"CMDB_TASK : {task} started user=" in x["msg"]]
+    """task: CMDBNotifierTask (1066) / CMDBDeletionTask (1067) / CMDBAdditionTask (1068).
+    The new sender does not always write the "started" line (10 Dec run B): a full sync ran 18:12-18:30
+    (its run ends with "full sync recorded") and delta syncs ran 18:54 / 19:33 ("run opened, mode=DELTA"),
+    all without a CMDB_TASK line. Those runs count too; the time given is the run's first line."""
+    hits = [x for x in lines if f"CMDB_TASK : {task} started user=" in x["msg"]]
+    mark = {"CMDBAdditionTask": "full sync recorded", "CMDBNotifierTask": "run opened, mode=DELTA"}.get(task)
+    if mark:
+        first = {}
+        for x in sorted(lines, key=lambda x: x["t"]):
+            r = re.search(r"\brun=([\w-]+)", x["msg"])
+            if r:
+                first.setdefault(r.group(1), x)
+        for x in lines:
+            r = re.search(r"\brun=([\w-]+)", x["msg"])
+            if r and mark in x["msg"] and first[r.group(1)] not in hits:
+                hits.append(first[r.group(1)])
+    return sorted(hits, key=lambda x: x["t"])
 
 
 def errors(lines):

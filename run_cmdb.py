@@ -63,7 +63,7 @@ PORT = ["centos.org", "rockylinux.org", "almalinux.org", "alpinelinux.org", "gen
         "sourceforge.net", "codeberg.org", "launchpad.net", "kde.org"]
 SPARE = {"PING": ["208.67.222.123", "208.67.220.123"], "PORT": ["gitea.com", "freedesktop.org"]}
 WAIT_1067, WAIT_1066, INGEST = 8 * 60, 25 * 60, 150
-WAIT_1068 = 15 * 60  # CMDBAdditionTask is scheduled 1 min after the save (CMDBUtil.java:2103)
+WAIT_1068 = 30 * 60  # CMDBAdditionTask is scheduled 1 min after the save (CMDBUtil.java:2103); 10 Dec: full sync of 685 monitors took 18 min
 
 
 def now():
@@ -234,6 +234,9 @@ class Run:
             return {"blocked": f"{self.tool_name} CMDB not readable"}
         m = self.M[lab]
         r = self.sdp.find(m["kind"], self.ci_name(lab))
+        if "error" in r:  # 10 Dec run B: one Halo read failed mid-check and blocked the case - read once more
+            time.sleep(20)
+            r = self.sdp.find(m["kind"], self.ci_name(lab))
         if "error" in r:
             return {"blocked": r["error"]}
         cis = r["cis"]
