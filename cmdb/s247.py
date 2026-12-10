@@ -165,6 +165,28 @@ class S247:
         c, r = self.call("PUT", f"/integration/{OWN[self.tool]['path']}/{d['service_id']}", body)
         return c, (r or {}).get("message")
 
+    def other_halo_cmdb_off(self):
+        """Halo allows CMDB on only ONE Halo integration per account (09 Dec: save refused, "HALO CMDB Sanity
+        already syncs CMDB"). Re-add on our own Halo integration first switches CMDB OFF on the other one.
+        Its settings are saved to a backup file first; it is NOT switched back on (user decision 09 Dec).
+        Returns [(name, http, message, backup file)]."""
+        o, done = OWN["halo"], []
+        for x in self.tool_services():
+            if x.get("name") == o["name"]:
+                continue
+            c, b = self.call("GET", f"/integration/{o['path']}/{x['service_id']}")
+            det = (b.get("data") or {}) if c == 200 else {}
+            if det.get("cmdb_integration") is not True:
+                continue
+            bk = os.path.join(self.dir, f"cmdb_backup_{x['service_id']}_{time.strftime('%Y%m%d_%H%M')}.json")
+            with open(bk, "w") as f:
+                json.dump(det, f, indent=1)
+            body = {k: v for k, v in det.items() if k not in SNOW_DROP and k not in HALO_NO_KEYS}
+            body["cmdb_integration"] = False
+            c, r = self.call("PUT", f"/integration/{o['path']}/{x['service_id']}", body)
+            done.append((x.get("name"), c, (r or {}).get("message"), bk))
+        return done
+
     def set_cmdb(self, cfg):
         """cfg: {"S":0|1|3,"D":0|1|3,"sv":state,"dv":state} or {"raw":{...}}; plus optional "extra"."""
         det = copy.deepcopy(self.sdpod()["details"])

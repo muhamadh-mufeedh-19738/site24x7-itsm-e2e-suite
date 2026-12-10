@@ -179,6 +179,13 @@ class Run:
         off = self.s.stored().get("cmdb_integration")
         log("re-add: CMDB -> No", code_off, msg_off, "stored:", off)
         time.sleep(30)
+        freed = []
+        if self.a.tool == "halo":  # only one Halo integration may sync CMDB: switch the other one off first
+            for name, c, m, bk in self.s.other_halo_cmdb_off():
+                log(f"re-add: CMDB -> No on '{name}' (only one Halo CMDB allowed)", c, m, "backup", bk)
+                freed.append(f"CMDB switched OFF on '{name}' -> HTTP {c} {m} (backup {os.path.basename(bk)}; not switched back)")
+            if freed:
+                time.sleep(30)
         t1 = time.time()
         on = self.s.set_cmdb(K.NONE)
         log("re-add: CMDB -> Yes", on["http"], on["message"], "stored:", on["stored"].get("cmdb_integration"))
@@ -193,7 +200,7 @@ class Run:
             logs = {"verdict": "FAIL", "why": f"CMDBAdditionTask did not start within {WAIT_1068 // 60} min of CMDB No -> Yes "
                                               "(API save; check whether the UI toggle schedules it)", "lines": logs.get("lines")}
         self.add_case({"id": "A01", "sheet": ["CMDB_01", "CMDB_02"], "title": "Re-add: CMDB No -> Yes saves and starts the full sync",
-                       "setting": setting, "wait": w, "logs": logs, "applog": self.applog(t0)})
+                       "steps": freed, "setting": setting, "wait": w, "logs": logs, "applog": self.applog(t0)})
 
     # ------------------------------------------------------------ helpers
     def kind(self, lab):
