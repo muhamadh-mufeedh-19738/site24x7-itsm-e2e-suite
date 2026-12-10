@@ -1384,7 +1384,14 @@ def verify_state(ctx, track, tpl, mon, state, since, cases, how="", expect_templ
                 if key != "snow" and len(tk_rows) > 1:
                     # 9 Dec (#12): a duplicate TROUBLE alert made two requests
                     # (30376, 30377); the UP closes the latest one, so check that one
-                    tk_rows = sorted(tk_rows, key=lambda x: int(x.get("id")) if str(x.get("id") or "").isdigit() else 0)
+                    # tk_rows = sorted(tk_rows, key=lambda x: int(x.get("id")) if str(x.get("id") or "").isdigit() else 0)
+                    # 10 Dec (#14): SDP internal ids are not in creation order
+                    # (30525 has a lower id than 30518), so sort by created time,
+                    # then the request number; HaloITSM has neither, so its id decides
+                    tk_rows = sorted(tk_rows, key=lambda x: (
+                        int(((x.get("created_time") or {}).get("value")) or 0),
+                        int(x.get("display_id")) if str(x.get("display_id") or "").isdigit() else 0,
+                        int(x.get("id")) if str(x.get("id") or "").isdigit() else 0))
             else:
                 tk_rows = wait_tickets(ctx, it, marker, since, fresh=True)
             if not tk_rows:
@@ -2292,7 +2299,22 @@ def values_track(ctx):
                 good, bad = check_values(it, tk, {}, t["mapping"], st)
                 if bad:
                     probs[key][st].append(f"round {i}: {bad[:3]}")
+            up_at = N.now_utc()
             drive(ctx, mon, "up")
+            # 10 Dec (#14): the monitor showed UP at 14:00:46 but the UP alert
+            # reached the integrations only at 14:02:10, after the next TROUBLE
+            # (14:01:54), so that TROUBLE updated the old request instead of
+            # making a new one. Wait for every UP row before the next round.
+            waiting = [ctx.its[k].svc_name for k in tpl]
+            deadline_up = time.time() + 180
+            while waiting and time.time() < deadline_up:
+                rows_up = alert_rows(ctx, mon, up_at - timedelta(seconds=30))
+                waiting = [n for n in waiting
+                           if not any(r["to"] == n and " is up" in r["message"].lower() for r in rows_up)]
+                if waiting:
+                    time.sleep(20)
+            if waiting:
+                log(f"    round {i} {st}: no UP alert log row after 3 minutes for {waiting}")
             time.sleep(30)
     for key, p in probs.items():
         for st, cid in (("trouble", "NT_FS_024"), ("critical", "NT_FS_025")):
